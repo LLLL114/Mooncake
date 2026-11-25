@@ -1,6 +1,13 @@
 """Framework-neutral KV-cache reshard contracts and planning API."""
 
 from ._store.binding import KVCacheStoreRuntimeBinding
+from ._store.gather import (
+    GATHER_HEADER_BYTES,
+    GatherPage,
+    GatherPageReader,
+    StoreReadTarget,
+    encode_gather_object_header,
+)
 from ._store.manifest import (
     KVCacheStoreFormat,
     KVCacheStoreFragment,
@@ -16,6 +23,7 @@ from ._store.planner import (
     plan_kv_cache_store_load,
     plan_kv_cache_store_upload,
 )
+from ._store.reader_registry import StorePageReader, get_store_page_reader
 from ._store.serde import (
     kv_cache_store_layout_from_json,
     kv_cache_store_layout_to_json,
@@ -90,6 +98,9 @@ from .snapshot_serde import (
 from .transfer import KVCacheRuntimeTransferPlan, KVCacheWrite
 
 __all__ = [
+    "GATHER_HEADER_BYTES",
+    "GatherPage",
+    "GatherPageReader",
     "KVCacheBufferBinding",
     "KVCacheCompletion",
     "KVCacheComponent",
@@ -129,7 +140,11 @@ __all__ = [
     "KVCacheWrite",
     "KVCacheWriterReceipt",
     "SnapshotId",
+    "StorePageReader",
+    "StoreReadTarget",
     "assemble_kv_cache_placement",
+    "encode_gather_object_header",
+    "get_store_page_reader",
     "kv_cache_logical_plan_from_json",
     "kv_cache_logical_plan_to_json",
     "kv_cache_part_from_json",

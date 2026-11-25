@@ -242,8 +242,11 @@ def json_integer(value: object, label: str, *, minimum: int = 0) -> int:
     return value
 
 
+MAX_JSON_BYTES = 16 * 1024 * 1024
+
+
 def load_json_object(value: str, label: str) -> Mapping[str, object]:
-    if type(value) is not str or len(value.encode("utf-8")) > 16 * 1024 * 1024:
+    if type(value) is not str or len(value.encode("utf-8")) > MAX_JSON_BYTES:
         raise ValueError("KV-cache JSON must be text within the 16 MiB wire limit")
 
     def reject_constant(constant: str) -> None:

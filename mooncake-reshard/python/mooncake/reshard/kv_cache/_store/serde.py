@@ -156,6 +156,109 @@ def kv_cache_store_manifest_from_json(value: str) -> KVCacheStoreManifest:
     return manifest
 
 
+def _structural_body(m: KVCacheStoreManifest) -> bytes:
+    """Self-contained JSON. Share layer sets, use fixed column order, derive identities."""
+
+    layout = m.layout
+    layers = layout.descriptor.global_layer_ids
+    positions = {v: i for i, v in enumerate(layers)}
+    indices: dict[tuple[int, ...], int] = {}
+    sets: list[list[object]] = []
+    rows: list[list[object]] = []
+    for shard in layout.shards:
+        ids = shard.layer_ids
+        idx = indices.get(ids)
+        if idx is None:
+            idx = indices[ids] = len(sets)
+            start = positions[ids[0]]
+            # A slice indexes the descriptor's actual layer IDs, including sparse IDs.
+            if positions[ids[-1]] - start + 1 == len(ids):
+                sets.append([start, len(ids)])
+            else:
+                sets.append([None, list(ids)])
+        row: list[object] = [idx, shard.head_start, shard.head_count, shard.key_suffix]
+        rows.append(row)
+    return canonical_json(
+        {
+            "namespace": m.namespace,
+            "model_id": m.model_id,
+            "model_revision": m.model_revision,
+            "semantic_fingerprint": m.semantic_fingerprint,
+            "descriptor": _descriptor_to_wire(layout.descriptor),
+            "object_format": layout.object_format.value,
+            "layer_sets": sets,
+            "shards": rows,
+        }
+    ).encode()
+
+
+def _structural_manifest(body: bytes) -> KVCacheStoreManifest:
+
+    data = _load(
+        body.decode(),
+        {
+            "namespace",
+            "model_id",
+            "model_revision",
+            "semantic_fingerprint",
+            "descriptor",
+            "object_format",
+            "layer_sets",
+            "shards",
+        },
+        "Gather structural manifest",
+    )
+    descriptor = _descriptor_from_wire(cast(JsonValue, data["descriptor"]))
+    fmt = KVCacheStoreFormat(_string(data["object_format"], "object format"))
+    layers = descriptor.global_layer_ids
+    sets: list[tuple[int, ...]] = []
+    remaining = 100_000
+    for value in _items(data["layer_sets"], "layer sets"):
+        v = _items(value, "layer set")
+        if len(v) != 2:
+            raise ValueError("invalid Gather layer set")
+        if v[0] is None:
+            explicit = _items(v[1], "explicit layer IDs")
+            if not 0 < len(explicit) <= remaining:
+                raise ValueError("invalid Gather layer set size")
+            ids = tuple(_integer(i, "layer id") for i in explicit)
+        else:
+            first = _integer(v[0], "first layer index")
+            count = _integer(v[1], "layer count", minimum=1)
+            if count > remaining or first + count > len(layers):
+                raise ValueError("invalid Gather layer slice")
+            ids = layers[first : first + count]
+        remaining -= len(ids)
+        sets.append(ids)
+    shards: list[KVCacheStoreShard] = []
+    remaining = 100_000
+    for value in _items(data["shards"], "shards"):
+        row = _items(value, "shard")
+        if len(row) != 4:
+            raise ValueError("invalid Gather shard columns")
+        idx = _integer(row[0], "layer set id")
+        if idx >= len(sets):
+            raise ValueError("invalid Gather layer set id")
+        remaining -= len(sets[idx]) * len(descriptor.components)
+        if remaining < 0:
+            raise ValueError("Store fragment count limit exceeded")
+        shards.append(
+            KVCacheStoreShard(
+                sets[idx],
+                _integer(row[1], "head start"),
+                _integer(row[2], "head count", minimum=1),
+                _string(row[3], "key suffix"),
+            )
+        )
+    return KVCacheStoreManifest(
+        _string(data["namespace"], "namespace"),
+        _string(data["model_id"], "model id"),
+        _string(data["model_revision"], "revision"),
+        _string(data["semantic_fingerprint"], "semantic fingerprint"),
+        KVCacheStoreLayout(descriptor, fmt, tuple(shards)),
+    )
+
+
 __all__ = [
     "kv_cache_store_layout_from_json",
     "kv_cache_store_layout_to_json",
