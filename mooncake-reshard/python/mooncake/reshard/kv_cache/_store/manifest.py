@@ -106,9 +106,15 @@ class KVCacheStoreLayout:
         shards = require_manifest_items(self.shards, "Store shards", KVCacheStoreShard)
         if len({shard.key_suffix for shard in shards}) != len(shards):
             raise ValueError("Store shard key suffixes must be unique")
-        if not shards or len(shards) * 2 > 100_000:
+        if not shards or len(shards) * len(self.descriptor.components) > 100_000:
             raise ValueError("Store object count limit exceeded or empty layout")
-        if sum(len(shard.layer_ids) * 2 for shard in shards) > 100_000:
+        if (
+            sum(
+                len(shard.layer_ids) * len(self.descriptor.components)
+                for shard in shards
+            )
+            > 100_000
+        ):
             raise ValueError("Store fragment count limit exceeded")
         object.__setattr__(
             self,
@@ -126,14 +132,14 @@ class KVCacheStoreLayout:
 
     @property
     def part_sizes(self) -> tuple[int, ...]:
-        """Each Part stores all K bytes followed by all V bytes."""
+        """Components occupy consecutive planes in descriptor order."""
         d = self.descriptor
         return tuple(
             require_integer(
                 len(shard.layer_ids)
                 * self.token_count
                 * shard.head_count
-                * (d.key_head_dim + d.value_head_dim)
+                * sum(d.head_dim(c) for c in d.components)
                 * d.itemsize,
                 "object size",
                 minimum=1,
@@ -152,12 +158,9 @@ class KVCacheStoreLayout:
                 shard.head_count,
                 self.token_count,
             )
-            for component_index, component in enumerate(d.components):
-                dim = (
-                    d.key_head_dim
-                    if component is KVCacheComponent.KEY
-                    else d.value_head_dim
-                )
+            plane_offset = 0
+            for component in d.components:
+                dim = d.head_dim(component)
                 head_bytes = dim * d.itemsize
                 if self.object_format is KVCacheStoreFormat.PLHD:
                     layer_stride, token_stride, head_stride = (
@@ -185,16 +188,12 @@ class KVCacheStoreLayout:
                             shard.head_start,
                             heads,
                             slot,
-                            local_layer * layer_stride
-                            + (
-                                layers * tokens * heads * d.key_head_dim * d.itemsize
-                                if component_index
-                                else 0
-                            ),
+                            plane_offset + local_layer * layer_stride,
                             token_stride,
                             head_stride,
                         )
                     )
+                plane_offset += layers * tokens * heads * head_bytes
         return tuple(result)
 
     @cached_property

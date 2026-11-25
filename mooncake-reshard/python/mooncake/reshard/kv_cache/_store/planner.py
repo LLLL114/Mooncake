@@ -67,7 +67,10 @@ def _check_limits(
         raise ValueError("limits must be KVCacheStorePlanningLimits")  # noqa: TRY004
     if len(layout.shards) > limits.max_parts:
         raise ValueError("Store part limit exceeded")
-    if sum(len(s.layer_ids) * 2 for s in layout.shards) > limits.max_fragments:
+    if (
+        sum(len(s.layer_ids) * len(layout.descriptor.components) for s in layout.shards)
+        > limits.max_fragments
+    ):
         raise ValueError("Store fragment limit exceeded")
     if sum(layout.part_sizes) > limits.max_bytes:
         raise ValueError("Store byte limit exceeded")
@@ -187,7 +190,10 @@ def _load_ranges(
     limits: KVCacheStorePlanningLimits,
 ) -> tuple[KVCacheStoreLoadRange, ...]:
     """Join sorted head intervals per layer/component, without a Cartesian scan."""
-    if sum(len(p.layer_ids) * 2 for p in parts) > limits.max_fragments:
+    if (
+        sum(len(p.layer_ids) * len(layout.descriptor.components) for p in parts)
+        > limits.max_fragments
+    ):
         raise ValueError("runtime fragment limit exceeded")
     inventory: dict[tuple[int, KVCacheComponent], list[KVCacheStoreFragment]] = {}
     for fragment in layout.fragments:
@@ -212,11 +218,7 @@ def _load_ranges(
                     (fragment,) = candidates
                     if len(result) >= limits.max_fragments:
                         raise ValueError("transfer range limit exceeded")
-                    dim = (
-                        layout.descriptor.key_head_dim
-                        if component is KVCacheComponent.KEY
-                        else layout.descriptor.value_head_dim
-                    )
+                    dim = layout.descriptor.head_dim(component)
                     useful_bytes += (
                         (stop - start)
                         * layout.token_count

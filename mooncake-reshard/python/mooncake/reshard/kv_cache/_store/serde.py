@@ -76,6 +76,7 @@ def kv_cache_store_layout_from_json(value: str) -> KVCacheStoreLayout:
         },
         "KV Store layout",
     )
+    descriptor = _descriptor_from_wire(cast(JsonValue, payload["descriptor"]))
     shards: list[KVCacheStoreShard] = []
     layer_count = 0
     for item in _items(payload["shards"], "Store shards"):
@@ -83,7 +84,7 @@ def kv_cache_store_layout_from_json(value: str) -> KVCacheStoreLayout:
             item, {"layer_ids", "head_start", "head_count", "key_suffix"}, "Store shard"
         )
         layer_count += len(_items(raw["layer_ids"], "layers"))
-        if layer_count * 2 > 100_000:
+        if layer_count * len(descriptor.components) > 100_000:
             raise ValueError("Store fragment count limit exceeded")
         shards.append(
             KVCacheStoreShard(
@@ -97,7 +98,7 @@ def kv_cache_store_layout_from_json(value: str) -> KVCacheStoreLayout:
             )
         )
     layout = KVCacheStoreLayout(
-        _descriptor_from_wire(cast(JsonValue, payload["descriptor"])),
+        descriptor,
         KVCacheStoreFormat(_string(payload["object_format"], "object_format")),
         tuple(shards),
     )

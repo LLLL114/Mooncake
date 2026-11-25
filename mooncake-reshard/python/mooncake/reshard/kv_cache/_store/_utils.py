@@ -16,8 +16,13 @@ _T = TypeVar("_T")
 
 def validate_store_descriptor(descriptor: KVCacheDescriptor) -> None:
     """Keep the fixed-page Store contract separate from R2R state resources."""
-    if descriptor.components != (KVCacheComponent.KEY, KVCacheComponent.VALUE):
-        raise ValueError("Store reshard supports only K/V components")
+    if descriptor.components not in (
+        (KVCacheComponent.KEY, KVCacheComponent.VALUE),
+        (KVCacheComponent.KEY,),
+        (KVCacheComponent.VALUE,),
+        (KVCacheComponent.LATENT,),
+    ):
+        raise ValueError("Store requires K/V or MLA latent KV")
     if descriptor.layout is not KVCacheLayout.NHD:
         raise ValueError("Store reshard supports only NHD descriptors")
 
