@@ -16,6 +16,7 @@ from mooncake.reshard.kv_cache._store.serde import (
     _structural_body,
     _structural_manifest,
 )
+from test_kv_cache_reshard import _placement as joint_placement
 from test_store_gather import FORMATS, Store, _placement, memory_binding
 
 
@@ -23,8 +24,15 @@ from test_store_gather import FORMATS, Store, _placement, memory_binding
 @pytest.mark.parametrize("irregular", [False, True])
 def test_structural_table_round_trip(fmt, irregular):
     layers = ((0, 2), (1, 3)) if irregular else ((0, 1), (2, 3))
-    src = _placement("src", layers, 2)
-    layout = plan_kv_cache_store_upload(src, object_format=fmt).layout
+    placement = (
+        joint_placement if fmt is KVCacheStoreFormat.PAGE_UNIFIED else _placement
+    )
+    src = placement("src", layers, 2)
+    layout = plan_kv_cache_store_upload(
+        src,
+        object_format=fmt,
+        head_group_size=1 if fmt is KVCacheStoreFormat.PAGE_UNIFIED else 0,
+    ).layout
     m = replace(_manifest(layout), model_revision="révision")
     compact = _structural_body(m)
     raw = json.loads(compact)
@@ -40,12 +48,14 @@ def test_structural_table_round_trip(fmt, irregular):
 
 
 @pytest.mark.parametrize(
-    "fault", ["slice", "negative", "ref", "row", "marker", "legacy", "extent"]
+    "fault",
+    ["slice", "negative", "ref", "row", "marker", "legacy", "extent", "joint_planes"],
 )
 def test_rejects_malformed_and_old_headers(fault):
     import hashlib
 
-    p = _placement("src", ((0, 1),), 1)
+    placement = joint_placement if fault == "joint_planes" else _placement
+    p = placement("src", ((0, 1),), 1)
     m = _manifest(plan_kv_cache_store_upload(p, object_format=FORMATS[0]).layout)
     table = json.loads(_structural_body(m))
     if fault == "slice":

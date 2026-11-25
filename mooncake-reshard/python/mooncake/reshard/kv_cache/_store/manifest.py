@@ -25,11 +25,12 @@ from ._utils import canonical_digest as _canonical_digest
 
 
 class KVCacheStoreFormat(str, Enum):
-    """Axis order within each K or V component of a Part; D is contiguous."""
+    """Physical axis order of a shard. The head dimension is contiguous."""
 
     PLHD = "PLHD"  # [token, layer, head, dim]
     LPHD = "LPHD"  # [layer, token, head, dim]
     HPLD = "HPLD"  # [head, token, layer, dim]
+    PAGE_UNIFIED = "PAGE_UNIFIED"  # [head_group, layer, K/V, token, head_in_group, dim]
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,7 @@ class KVCacheStoreShard:
     head_start: int
     head_count: int
     key_suffix: str
+    head_group_size: int = 0
 
     def __post_init__(self) -> None:
         require_nonempty_string(self.key_suffix, "key_suffix")
@@ -51,6 +53,9 @@ class KVCacheStoreShard:
             require_integer(layer, "global_layer_id")
         require_integer(self.head_start, "head_start")
         require_integer(self.head_count, "head_count", minimum=1)
+        require_integer(self.head_group_size, "head_group_size")
+        if self.head_group_size and self.head_count % self.head_group_size:
+            raise ValueError("head_group_size must divide shard heads")
         require_integer(self.head_start + self.head_count, "head_end")
         object.__setattr__(self, "layer_ids", tuple(sorted(layers)))
 
@@ -108,13 +113,18 @@ class KVCacheStoreLayout:
             raise ValueError("Store shard key suffixes must be unique")
         if not shards or len(shards) * len(self.descriptor.components) > 100_000:
             raise ValueError("Store object count limit exceeded or empty layout")
-        if (
-            sum(
-                len(shard.layer_ids) * len(self.descriptor.components)
-                for shard in shards
-            )
-            > 100_000
-        ):
+        if self.object_format is KVCacheStoreFormat.PAGE_UNIFIED:
+            if (
+                self.descriptor.components
+                != (KVCacheComponent.KEY, KVCacheComponent.VALUE)
+                or self.descriptor.key_head_dim != self.descriptor.value_head_dim
+            ):
+                raise ValueError(
+                    "page_unified requires equal K/V dimensions and key,value order"
+                )
+        elif any(shard.head_group_size for shard in shards):
+            raise ValueError("head groups require page_unified")
+        if self.fragment_count > 100_000:
             raise ValueError("Store fragment count limit exceeded")
         object.__setattr__(
             self,
@@ -132,7 +142,7 @@ class KVCacheStoreLayout:
 
     @property
     def part_sizes(self) -> tuple[int, ...]:
-        """Components occupy consecutive planes in descriptor order."""
+        """Total bytes contributed by each source shard."""
         d = self.descriptor
         return tuple(
             require_integer(
@@ -148,6 +158,15 @@ class KVCacheStoreLayout:
         )
 
     @property
+    def fragment_count(self) -> int:
+        return sum(
+            len(s.layer_ids)
+            * len(self.descriptor.components)
+            * (s.head_count // (s.head_group_size or s.head_count))
+            for s in self.shards
+        )
+
+    @property
     def fragments(self) -> tuple[KVCacheStoreFragment, ...]:
         """Derive affine offsets without enumerating tokens or individual bytes."""
         result: list[KVCacheStoreFragment] = []
@@ -158,6 +177,30 @@ class KVCacheStoreLayout:
                 shard.head_count,
                 self.token_count,
             )
+            if self.object_format is KVCacheStoreFormat.PAGE_UNIFIED:
+                group_heads = shard.head_group_size or heads
+                head_bytes = d.key_head_dim * d.itemsize
+                component_bytes = tokens * group_heads * head_bytes
+                layer_bytes = 2 * component_bytes
+                for group_start in range(0, heads, group_heads):
+                    group_offset = (group_start // group_heads) * layers * layer_bytes
+                    for local_layer, global_layer in enumerate(shard.layer_ids):
+                        for component_index, component in enumerate(d.components):
+                            result.append(
+                                KVCacheStoreFragment(
+                                    global_layer,
+                                    component,
+                                    shard.head_start + group_start,
+                                    group_heads,
+                                    slot,
+                                    group_offset
+                                    + local_layer * layer_bytes
+                                    + component_index * component_bytes,
+                                    group_heads * head_bytes,
+                                    head_bytes,
+                                )
+                            )
+                continue
             plane_offset = 0
             for component in d.components:
                 dim = d.head_dim(component)
@@ -196,9 +239,16 @@ class KVCacheStoreLayout:
                 plane_offset += layers * tokens * heads * head_bytes
         return tuple(result)
 
+    def _content(self):
+        content = asdict(self)
+        if self.object_format is not KVCacheStoreFormat.PAGE_UNIFIED:
+            for shard in content["shards"]:
+                shard.pop("head_group_size")
+        return content
+
     @cached_property
     def digest(self) -> str:
-        content = asdict(self)
+        content = self._content()
         content["descriptor"] = descriptor_identity(self.descriptor)
         return _canonical_digest(content)
 
@@ -254,6 +304,7 @@ class KVCacheStoreManifest:
     @cached_property
     def digest(self) -> str:
         content = asdict(self)
+        content["layout"] = self.layout._content()
         content["layout"]["descriptor"] = descriptor_identity(self.layout.descriptor)
         return _canonical_digest(content)
 

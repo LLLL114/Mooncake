@@ -1,7 +1,7 @@
 """Gather reads resolve a source manifest, plan local KV ranges, then transfer them.
 
-The Store object contains a manifest header followed by one component's rank
-payloads. Discovery and payload I/O have separate locks and scratch areas.
+A Gather object contains the source manifest followed by rank payloads for a
+single component or a native page_unified K/V pair. Discovery and payload I/O have separate locks and scratch areas.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from ..resolved import (
 from ..types import KVCacheComponent, require_integer, require_nonempty_string
 from ._utils import MAX_JSON_BYTES
 from .binding import KVCacheStoreRuntimeBinding, validate_store_binding
-from .manifest import KVCacheStoreManifest
+from .manifest import KVCacheStoreFormat, KVCacheStoreManifest
 from .planner import plan_kv_cache_store_load
 from .range_store import (
     PreparedRangeStore,
@@ -58,9 +58,18 @@ def _reserved_bytes(used: int) -> int:
     return max(GATHER_HEADER_BYTES, 1 << (used - 1).bit_length())
 
 
+def _validate_gather_components(manifest: KVCacheStoreManifest) -> None:
+    if (
+        len(manifest.layout.descriptor.components) != 1
+        and manifest.layout.object_format is not KVCacheStoreFormat.PAGE_UNIFIED
+    ):
+        raise ValueError(
+            "Gather objects require a single KV component or native page_unified K/V"
+        )
+
+
 def _wire_header(manifest: KVCacheStoreManifest) -> bytes:
-    if len(manifest.layout.descriptor.components) != 1:
-        raise ValueError("Gather objects require a single KV component")
+    _validate_gather_components(manifest)
     body = _structural_body(manifest)
     if len(body) > MAX_JSON_BYTES:
         raise ValueError("Gather manifest exceeds the Store JSON wire limit")
@@ -141,7 +150,7 @@ def _compile_regions(
 
 
 class StoreReadTarget(NamedTuple):
-    """Rank-local placement and registered destination for one KV component."""
+    """Rank-local placement and registered destination for one Gather object layout."""
 
     placement: KVCachePlacementManifest
     binding: KVCacheStoreRuntimeBinding
@@ -187,7 +196,7 @@ class _Target:
 
 
 class GatherPageReader:
-    """Read one component per batch using rank-local destination bindings.
+    """Read a batch of single-component or native unified pages into a bound target.
 
     batch_get_into validates the caller's buffers. discover resolves source
     manifests; load plans byte ranges and transfers the verified prefix.
@@ -229,16 +238,17 @@ class GatherPageReader:
                 "Gather requires scratch for one header and tag and a header-sized batch"
             )
         self._address = ctypes.addressof(ctypes.c_char.from_buffer(self._scratch))
-        self._targets: dict[KVCacheComponent, _Target] = {}
+        self._targets: dict[tuple[KVCacheComponent, ...], _Target] = {}
         for placement, destination, domain in (
             StoreReadTarget(target, binding, model_domain),
             *additional_targets,
         ):
             components = placement.descriptor.components
-            if len(components) != 1 or components[0] in self._targets:
-                raise ValueError(
-                    "each Gather target requires a distinct single KV component"
-                )
+            if (
+                len(components) != 1
+                and components != (KVCacheComponent.KEY, KVCacheComponent.VALUE)
+            ) or components in self._targets:
+                raise ValueError("each Gather target requires a distinct component set")
             spans = validate_store_binding(
                 placement,
                 destination,
@@ -260,7 +270,7 @@ class GatherPageReader:
                 templates = ranges_store
             else:
                 templates = SnapshotRangeTemplates(ranges_store)
-            self._targets[components[0]] = _Target(
+            self._targets[components] = _Target(
                 placement,
                 destination,
                 domain,
@@ -287,7 +297,7 @@ class GatherPageReader:
             raise ValueError("Gather payload reads require at least two ranges")
         self._headers: OrderedDict[bytes, KVCacheStoreManifest] = OrderedDict()
         self._plans: OrderedDict[str, _PagePlan] = OrderedDict()
-        self._layout_hints: dict[KVCacheComponent, str] = {}
+        self._layout_hints: dict[tuple[KVCacheComponent, ...], str] = {}
         self._discover_lock = Lock()
         self._load_lock = Lock()
 
@@ -330,8 +340,8 @@ class GatherPageReader:
         if not count or count * _HEADER.size > len(self._scratch):
             return 0
         with self._discover_lock, self._load_lock:
-            (component,) = target.placement.descriptor.components
-            layout_id = self._layout_hints.get(component)
+            components = target.placement.descriptor.components
+            layout_id = self._layout_hints.get(components)
             plan = self._plans.get(layout_id) if layout_id is not None else None
             if plan is None or plan.target is not target or not plan.templates:
                 return 0
@@ -510,7 +520,7 @@ class GatherPageReader:
                 )
             return next(iter(self._targets.values()))
         components = manifest.descriptor.components
-        bound = self._targets.get(components[0]) if len(components) == 1 else None
+        bound = self._targets.get(components)
         if bound is None or manifest.digest != bound.placement.digest:
             raise ValueError("target manifest differs from the reader binding")
         return bound
@@ -596,6 +606,7 @@ class GatherPageReader:
         ):
             raise ValueError("invalid Gather manifest digest")
         manifest = _structural_manifest(body)
+        _validate_gather_components(manifest)
         if (
             manifest.layout.descriptor.components
             != target.placement.descriptor.components
@@ -625,11 +636,11 @@ class GatherPageReader:
                 )
             plans.append(plan)
         # Mixed batches should discover their prefixes before reading payloads.
-        (component,) = target.placement.descriptor.components
+        components = target.placement.descriptor.components
         if all(plan is plans[0] for plan in plans):
-            self._layout_hints[component] = pages[0].manifest.layout.layout_id
+            self._layout_hints[components] = pages[0].manifest.layout.layout_id
         else:
-            self._layout_hints.pop(component, None)
+            self._layout_hints.pop(components, None)
         return plans, operations, nbytes
 
     def _plan_page(self, target: _Target, manifest: KVCacheStoreManifest) -> _PagePlan:

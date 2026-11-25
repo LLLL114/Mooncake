@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import asdict
 from typing import cast
 
 from ..serde import JsonValue, _descriptor_from_wire, _descriptor_to_wire
@@ -55,7 +54,7 @@ def kv_cache_store_layout_to_json(layout: KVCacheStoreLayout) -> str:
         raise ValueError("layout must be a KVCacheStoreLayout")  # noqa: TRY004
     return _dump(
         {
-            **asdict(layout),
+            **layout._content(),
             "descriptor": _descriptor_to_wire(layout.descriptor),
             "layout_id": layout.layout_id,
             "layout_digest": layout.digest,
@@ -78,11 +77,14 @@ def kv_cache_store_layout_from_json(value: str) -> KVCacheStoreLayout:
     )
     descriptor = _descriptor_from_wire(cast(JsonValue, payload["descriptor"]))
     shards: list[KVCacheStoreShard] = []
+    fmt = KVCacheStoreFormat(_string(payload["object_format"], "object_format"))
+    page_unified = fmt is KVCacheStoreFormat.PAGE_UNIFIED
+    fields = {"layer_ids", "head_start", "head_count", "key_suffix"}
+    if page_unified:
+        fields.add("head_group_size")
     layer_count = 0
     for item in _items(payload["shards"], "Store shards"):
-        raw = _fields(
-            item, {"layer_ids", "head_start", "head_count", "key_suffix"}, "Store shard"
-        )
+        raw = _fields(item, fields, "Store shard")
         layer_count += len(_items(raw["layer_ids"], "layers"))
         if layer_count * len(descriptor.components) > 100_000:
             raise ValueError("Store fragment count limit exceeded")
@@ -95,11 +97,14 @@ def kv_cache_store_layout_from_json(value: str) -> KVCacheStoreLayout:
                 _integer(raw["head_start"], "head_start"),
                 _integer(raw["head_count"], "head_count", minimum=1),
                 _string(raw["key_suffix"], "key_suffix"),
+                _integer(raw["head_group_size"], "head_group_size")
+                if page_unified
+                else 0,
             )
         )
     layout = KVCacheStoreLayout(
         descriptor,
-        KVCacheStoreFormat(_string(payload["object_format"], "object_format")),
+        fmt,
         tuple(shards),
     )
     if (
@@ -177,6 +182,8 @@ def _structural_body(m: KVCacheStoreManifest) -> bytes:
             else:
                 sets.append([None, list(ids)])
         row: list[object] = [idx, shard.head_start, shard.head_count, shard.key_suffix]
+        if layout.object_format is KVCacheStoreFormat.PAGE_UNIFIED:
+            row.append(shard.head_group_size)
         rows.append(row)
     return canonical_json(
         {
@@ -233,7 +240,7 @@ def _structural_manifest(body: bytes) -> KVCacheStoreManifest:
     remaining = 100_000
     for value in _items(data["shards"], "shards"):
         row = _items(value, "shard")
-        if len(row) != 4:
+        if len(row) != (5 if fmt is KVCacheStoreFormat.PAGE_UNIFIED else 4):
             raise ValueError("invalid Gather shard columns")
         idx = _integer(row[0], "layer set id")
         if idx >= len(sets):
@@ -247,6 +254,7 @@ def _structural_manifest(body: bytes) -> KVCacheStoreManifest:
                 _integer(row[1], "head start"),
                 _integer(row[2], "head count", minimum=1),
                 _string(row[3], "key suffix"),
+                _integer(row[4], "head group size") if len(row) == 5 else 0,
             )
         )
     return KVCacheStoreManifest(

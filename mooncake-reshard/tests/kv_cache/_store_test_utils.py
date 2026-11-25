@@ -14,7 +14,9 @@ from mooncake.reshard.kv_cache import (
 )
 from test_kv_cache_reshard import _placement
 
-FORMATS = tuple(KVCacheStoreFormat)
+# These reference fixtures encode separate K then V components.
+# The interleaved page_unified layout has its own independent fixture.
+FORMATS = (KVCacheStoreFormat.PLHD, KVCacheStoreFormat.LPHD, KVCacheStoreFormat.HPLD)
 
 
 def _layout(tp=1, layers=((0, 1), (2, 3)), fmt=FORMATS[0]):

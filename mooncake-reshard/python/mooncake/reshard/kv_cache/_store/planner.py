@@ -67,10 +67,7 @@ def _check_limits(
         raise ValueError("limits must be KVCacheStorePlanningLimits")  # noqa: TRY004
     if len(layout.shards) > limits.max_parts:
         raise ValueError("Store part limit exceeded")
-    if (
-        sum(len(s.layer_ids) * len(layout.descriptor.components) for s in layout.shards)
-        > limits.max_fragments
-    ):
+    if layout.fragment_count > limits.max_fragments:
         raise ValueError("Store fragment limit exceeded")
     if sum(layout.part_sizes) > limits.max_bytes:
         raise ValueError("Store byte limit exceeded")
@@ -90,6 +87,7 @@ class KVCacheStoreUploadPlan:
         source_placement: KVCachePlacementManifest,
         *,
         object_format: KVCacheStoreFormat,
+        head_group_size: int = 0,
         source_dp_rank: int | None = None,
         limits: KVCacheStorePlanningLimits = DEFAULT_STORE_PLANNING_LIMITS,
     ) -> None:
@@ -108,6 +106,7 @@ class KVCacheStoreUploadPlan:
                     f"{p.rank.tp}_{p.rank.pp}"
                     if source_placement.topology.pp_size > 1
                     else str(p.rank.tp),
+                    head_group_size,
                 )
                 for p in parts
             ),
@@ -247,6 +246,7 @@ def plan_kv_cache_store_upload(
     source_placement: KVCachePlacementManifest,
     *,
     object_format: KVCacheStoreFormat,
+    head_group_size: int = 0,
     source_dp_rank: int | None = None,
     limits: KVCacheStorePlanningLimits = DEFAULT_STORE_PLANNING_LIMITS,
 ) -> KVCacheStoreUploadPlan:
@@ -254,6 +254,7 @@ def plan_kv_cache_store_upload(
     return KVCacheStoreUploadPlan(
         source_placement,
         object_format=object_format,
+        head_group_size=head_group_size,
         source_dp_rank=source_dp_rank,
         limits=limits,
     )
