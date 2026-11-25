@@ -10,6 +10,7 @@ from mooncake.reshard.kv_cache import (
     GatherPageReader,
     encode_gather_object_header,
 )
+from mooncake.reshard.kv_cache._store.serde import _structural_body
 from test_store_gather import (
     FORMATS,
     PreparedMemoryStore,
@@ -33,9 +34,6 @@ class StrictPrepared(PreparedMemoryStore):
 class SizedPrepared(StrictPrepared):
     def get_size(self, key):
         return len(self.objects.get(key, b""))
-
-
-from mooncake.reshard.kv_cache._store.serde import _structural_body
 
 
 def with_body_size(manifest, size):
@@ -100,6 +98,34 @@ def test_discover_and_restore_mixed_header_sizes(backend, scratch_blocks):
     # Stale discovery must not validate a replacement at different offsets.
     store.objects["l"] = wire
     assert reader.load([hits[1]], offsets) == 0
+
+
+@pytest.mark.parametrize("backend", [Store, SizedPrepared])
+def test_packed_prefixes_survive_extended_body_reads(backend):
+    target = _placement("src", ((0, 1),), 1)
+    small, wire = page(target, FORMATS[0])
+    large = with_body_size(small, 9000)
+    other = with_body_size(small, 7000)
+    payload = wire[GATHER_HEADER_BYTES:]
+    objects = {
+        "large": encode_gather_object_header(large) + payload,
+        "small": wire,
+        "other": encode_gather_object_header(other) + payload,
+    }
+    binding, buffers, _ = memory_binding(
+        target, target.parts[0].participant_id, FORMATS[0], 1, "op", fill=False
+    )
+    reader = GatherPageReader(
+        backend(objects),
+        target,
+        binding,
+        small.model_domain,
+        bytearray(GatherPageReader.scratch_bytes(4)),
+    )
+    keys = ["large", "small", "other", "large"]
+    assert [p.manifest for p in reader.discover(keys)] == [large, small, other, large]
+    assert [p.key for p in reader.discover([*keys, "missing", "small"])] == keys
+    assert all(not any(bytes(buf)) for buf in buffers)
 
 
 def test_extended_header_truncation_and_digest_are_checked():

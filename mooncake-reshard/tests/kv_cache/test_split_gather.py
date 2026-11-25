@@ -169,3 +169,45 @@ def test_unqualified_or_wrong_component_cannot_consume_cached_page():
     assert bytes(vbufs[0]) == bytes(len(vexpected[0]))
     assert read("v", v) == [len(vexpected[0])]
     assert [bytes(kbufs[0]), bytes(vbufs[0])] == [kexpected[0], vexpected[0]]
+
+
+def test_tiled_heads_round_trip_with_nondivisible_width():
+    source = _placement("source", ((0,), (1, 2)), 1)
+    original = plan_kv_cache_store_upload(
+        source, object_format=KVCacheStoreFormat.LPHD
+    ).layout
+    # Old objects may describe multiple head blocks for each source rank.
+    tiled = replace(
+        original,
+        shards=tuple(
+            replace(
+                shard, head_start=start, head_count=count, key_suffix=f"{i}.{start}"
+            )
+            for i, shard in enumerate(original.shards)
+            for start, count in ((0, 3), (3, 1))
+        ),
+    )
+    assert sum(tiled.part_sizes) == sum(original.part_sizes)
+    manifest = _manifest(tiled)
+    payload = b"".join(
+        _reference(tiled, s.layer_ids, s.head_start, s.head_count, KVCacheComponent.KEY)
+        for s in tiled.shards
+    )
+    target = _placement("target", ((0, 1, 2),), 2)
+    for part in target.parts:
+        binding, buffers, expected = memory_binding(
+            target, part.participant_id, KVCacheStoreFormat.LPHD, 1, "test", fill=False
+        )
+        store = Store({"tile": encode_gather_object_header(manifest) + payload})
+        reader = get_store_page_reader()(
+            store,
+            target,
+            binding,
+            manifest.model_domain,
+            bytearray(GATHER_HEADER_BYTES + 32),
+        )
+        (region,) = binding.regions
+        assert reader.batch_get_into(["tile"], [region.address], [region.nbytes]) == [
+            len(expected[0])
+        ]
+        assert [bytes(b) for b in buffers] == expected

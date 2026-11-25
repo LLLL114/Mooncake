@@ -191,7 +191,7 @@ def test_discovery_overlaps_payload_without_overwriting_its_tag():
 
 
 def test_gather_batches_by_tag_slots_and_keeps_duplicate_keys():
-    scratch = bytearray(2 * (GATHER_HEADER_BYTES + 32))
+    scratch = bytearray(GatherPageReader.scratch_bytes(2))
 
     class UniqueSnapshotStore(Store):
         def get_into_ranges_from_snapshot(
@@ -464,3 +464,122 @@ def test_prepared_layer_first_allows_interleaved_page_envelopes():
     for buf, raw in zip(bufs, expected, strict=True):
         n = len(raw) // 2
         assert bytes(buf) == raw[:n] * 2 + raw[n:] * 2
+
+
+def test_snapshot_templates_translate_pointers_and_reuse_range_vectors():
+    class Capture(Store):
+        def get_into_ranges_from_snapshot(
+            self, snapshot, pointers, keys, dsts, srcs, sizes
+        ):
+            if len(pointers) == 4:
+                # Payload and tag are separate templates for each destination slot.
+                assert pointers[2] != pointers[0]
+                assert dsts[0][0] is dsts[2][0]
+                assert srcs[0][0] is srcs[2][0]
+                assert sizes[0][0] is sizes[2][0]
+                self.used_templates = True
+            return super().get_into_ranges_from_snapshot(
+                snapshot, pointers, keys, dsts, srcs, sizes
+            )
+
+    src = _placement("src", ((0, 1),), 1)
+    dst = _placement("dst", ((0, 1),), 2)
+    manifest, obj = page(src, FORMATS[0])
+    store = Capture({"a": obj, "b": obj})
+    binding, _, expected = memory_binding(
+        dst, dst.parts[0].participant_id, FORMATS[0], 1, "read", fill=False
+    )
+    buf = ctypes.create_string_buffer(2 * len(expected[0]))
+    (region,) = binding.regions
+    binding = replace(
+        binding,
+        regions=(replace(region, address=ctypes.addressof(buf), nbytes=len(buf)),),
+    )
+    reader = GatherPageReader(
+        store,
+        dst,
+        binding,
+        manifest.model_domain,
+        bytearray(2 * (GATHER_HEADER_BYTES + 32)),
+    )
+    offsets = [{region.region_id: len(expected[0])}, {region.region_id: 0}]
+    assert reader.read_into(["a", "b"], offsets) == 2
+    assert store.used_templates and bytes(buf) == expected[0] * 2
+
+
+def test_hot_plan_remains_bound_to_the_selected_target():
+    from mooncake.reshard.kv_cache import StoreReadTarget
+
+    key = _placement("k", ((0, 1),), 1)
+    value = _placement("v", ((0, 1),), 1, component=KVCacheComponent.VALUE)
+    fmt = FORMATS[0]
+    manifest, blob = page(value, fmt)
+    targets, outputs = [], []
+    for placement in (key, value):
+        binding, (output,), _ = memory_binding(
+            placement, placement.parts[0].participant_id, fmt, 1, "op", fill=False
+        )
+        # A framework may accidentally pass the V domain for both targets.
+        targets.append(StoreReadTarget(placement, binding, manifest.model_domain))
+        outputs.append(output)
+    reader = GatherPageReader(
+        Store({"v": blob}),
+        *targets[0],
+        bytearray(GATHER_HEADER_BYTES + 32),
+        additional_targets=targets[1:],
+    )
+
+    def read(index):
+        return reader.batch_get_into(
+            ["v"],
+            [ctypes.addressof(outputs[index])],
+            [len(outputs[index])],
+            target_manifest=targets[index].placement,
+        )
+
+    with pytest.raises(ValueError, match="component|selected target"):
+        read(0)
+    assert read(1) == [len(outputs[1])]
+    with pytest.raises(ValueError, match="component|selected target"):
+        read(0)
+    assert bytes(outputs[0]) == bytes(len(outputs[0]))
+
+
+def test_direct_ranges_restore_mixed_source_layouts_to_nonmonotonic_slots():
+    from mooncake.reshard.kv_cache import KVCacheStoreFormat
+
+    fmt = KVCacheStoreFormat.LPHD
+    m, a = page(_placement("a", ((0, 1), (2, 3)), 2), fmt)
+    _, b = page(_placement("b", ((0, 1, 2, 3),), 2), fmt)
+    dst = _placement("dst", ((0, 1, 2, 3),), 1)
+    binding, _, (expected,) = memory_binding(
+        dst, dst.parts[0].participant_id, fmt, 1, "op", fill=False
+    )
+    size = len(expected)
+    out = ctypes.create_string_buffer(5 * size)
+    region = replace(binding.regions[0], address=ctypes.addressof(out), nbytes=len(out))
+    _, direct = page(dst, fmt)
+    keys = ["first", "second", "third", "fourth", "direct"]
+    objects = {
+        key: wire[:GATHER_HEADER_BYTES]
+        + bytes((v + i) % 256 for v in wire[GATHER_HEADER_BYTES:])
+        for i, (key, wire) in enumerate(zip(keys, [a, b, b, a, direct], strict=True))
+    }
+    store = Store(objects)
+    reader = GatherPageReader(
+        store,
+        dst,
+        replace(binding, regions=(region,)),
+        m.model_domain,
+        bytearray(GatherPageReader.scratch_bytes(5)),
+    )
+    pages = reader.discover(keys)
+    slots = [2, 0, 1, 4, 3]
+    offsets = [{region.region_id: slot * size} for slot in slots]
+    assert reader.load(pages, offsets) == len(keys)
+    for i, slot in enumerate(slots):
+        assert out.raw[slot * size : (slot + 1) * size] == bytes(
+            (v + i) % 256 for v in expected
+        )
+    del store.objects["third"]
+    assert reader.load(pages, offsets) == 2

@@ -193,7 +193,6 @@ def _structural_body(m: KVCacheStoreManifest) -> bytes:
 
 
 def _structural_manifest(body: bytes) -> KVCacheStoreManifest:
-
     data = _load(
         body.decode(),
         {

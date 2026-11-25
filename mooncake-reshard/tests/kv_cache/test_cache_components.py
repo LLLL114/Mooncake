@@ -157,9 +157,7 @@ def test_component_types_are_part_of_semantic_identity():
     assert len(set(domains)) == 3
 
 
-@pytest.mark.parametrize(
-    "component", [KVCacheComponent.CONV, KVCacheComponent.SSM]
-)
+@pytest.mark.parametrize("component", [KVCacheComponent.CONV, KVCacheComponent.SSM])
 def test_store_rejects_r2r_only_state_resources(component):
     from test_runtime_transfer import memory_binding
 

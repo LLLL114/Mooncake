@@ -12,7 +12,7 @@ import struct
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from itertools import accumulate, chain, groupby
+from itertools import accumulate, chain, groupby, pairwise
 from threading import Lock
 from typing import NamedTuple
 
@@ -32,6 +32,7 @@ from .planner import plan_kv_cache_store_load
 from .range_store import (
     PreparedRangeStore,
     RangeStore,
+    SnapshotRangeTemplates,
     _PreparedRanges,
     gather_range_store,
 )
@@ -75,7 +76,7 @@ def encode_gather_object_header(manifest: KVCacheStoreManifest) -> bytes:
     return header.ljust(_reserved_bytes(len(header)), b"\0")
 
 
-def _body_length(header: memoryview) -> int:
+def _body_length(header: bytes) -> int:
     _, marker, length = _HEADER.unpack_from(header)
     if marker != _STRUCTURAL_MARKER:
         raise ValueError("unsupported Gather object header")
@@ -100,7 +101,8 @@ class _RegionTemplate:
 
 @dataclass(frozen=True)
 class _PagePlan:
-    tag: bytes
+    target: _Target
+    prefix: bytes
     object_bytes: int
     ranges: list[StoreByteRange]
     nbytes: int
@@ -108,7 +110,7 @@ class _PagePlan:
 
 
 def _compile_regions(
-    store: _PreparedRanges, ranges: list[StoreByteRange]
+    store: _PreparedRanges | SnapshotRangeTemplates, ranges: list[StoreByteRange]
 ) -> tuple[_RegionTemplate, ...]:
     by_region: dict[str, list[StoreByteRange]] = {}
     for record in ranges:
@@ -152,13 +154,14 @@ class _Target:
     binding: KVCacheStoreRuntimeBinding
     domain: str
     store: RangeStore | _PreparedRanges
+    templates: _PreparedRanges | SnapshotRangeTemplates
     regions: dict[str, KVCacheRegisteredRegion]
     payload_bytes: int
     end_address: int
 
     def destination_offsets(
         self, buffer_ptrs: Sequence[int], buffer_sizes: Sequence[int]
-    ) -> list[Mapping[str, int]]:
+    ) -> list[int]:
         """Validate each slot's capacity and translate its pointer from the region base."""
         if len(self.regions) != 1:
             raise ValueError(
@@ -166,7 +169,7 @@ class _Target:
             )
         region = self.binding.regions[0]
         extent = self.end_address - region.address
-        offsets: list[Mapping[str, int]] = []
+        offsets: list[int] = []
         for ptr, size in zip(buffer_ptrs, buffer_sizes, strict=True):
             delta = require_integer(ptr, "destination pointer") - region.address
             capacity = require_integer(size, "destination capacity")
@@ -179,7 +182,7 @@ class _Target:
                 raise ValueError(
                     "destination does not cover the bound slot within the registered region"
                 )
-            offsets.append({region.region_id: delta})
+            offsets.append(delta)
         return offsets
 
 
@@ -193,10 +196,16 @@ class GatherPageReader:
     call. All components use the same scratch, locks, header and plan caches.
 
     The caller owns the target allocations and the exclusive, Store-registered
-    scratch bytearray (4096 header bytes + 32 tag bytes per batch page).
+    scratch bytearray (see scratch_bytes for the planned batch size).
     Keep them registered and live until all calls finish.
     Only the returned prefix of load() is usable after partial I/O.
     """
+
+    @staticmethod
+    def scratch_bytes(batch_pages: int) -> int:
+        """Registered scratch for batched prefix discovery and payload checks."""
+        pages = require_integer(batch_pages, "batch pages", minimum=1)
+        return max(GATHER_HEADER_BYTES, pages * _HEADER.size) + pages * _TAG_BYTES
 
     def __init__(
         self,
@@ -244,22 +253,31 @@ class GatherPageReader:
                 for region in destination.regions
             ):
                 raise ValueError("Gather scratch overlaps a target region")
+            ranges_store = gather_range_store(
+                store, placement.descriptor, GATHER_HEADER_BYTES
+            )
+            if isinstance(ranges_store, _PreparedRanges):
+                templates = ranges_store
+            else:
+                templates = SnapshotRangeTemplates(ranges_store)
             self._targets[components[0]] = _Target(
                 placement,
                 destination,
                 domain,
-                gather_range_store(store, placement.descriptor, GATHER_HEADER_BYTES),
+                ranges_store,
+                templates,
                 {r.region_id: r for r in destination.regions},
                 sum(end - start for start, end in spans),
                 max(end for _, end in spans),
             )
         self._header_batch = min(
-            len(scratch) // (GATHER_HEADER_BYTES + _TAG_BYTES),
-            limits.max_batch_bytes // GATHER_HEADER_BYTES,
+            (len(scratch) - GATHER_HEADER_BYTES) // _TAG_BYTES,
+            len(scratch) // (_HEADER.size + _TAG_BYTES),
+            limits.max_batch_bytes // _HEADER.size,
             limits.max_batch_operations,
         )
         # Disjoint scratch permits discovery to overlap another request's payload I/O.
-        self._tag_start = self._header_batch * GATHER_HEADER_BYTES
+        self._tag_start = max(GATHER_HEADER_BYTES, self._header_batch * _HEADER.size)
         self._tag_slots = min(
             (len(scratch) - self._tag_start) // _TAG_BYTES,
             limits.max_batch_operations // 2,
@@ -269,6 +287,7 @@ class GatherPageReader:
             raise ValueError("Gather payload reads require at least two ranges")
         self._headers: OrderedDict[bytes, KVCacheStoreManifest] = OrderedDict()
         self._plans: OrderedDict[str, _PagePlan] = OrderedDict()
+        self._layout_hints: dict[KVCacheComponent, str] = {}
         self._discover_lock = Lock()
         self._load_lock = Lock()
 
@@ -291,8 +310,85 @@ class GatherPageReader:
         if len(keys) != len(buffer_ptrs) or len(keys) != len(buffer_sizes):
             raise ValueError("one destination pointer and capacity required per key")
         offsets = target.destination_offsets(buffer_ptrs, buffer_sizes)
-        n = self.read_into(keys, offsets, target_manifest=target.placement)
+        for key in keys:
+            require_nonempty_string(key, "page key")
+        n = self._read_cached_prefix(target, keys, offsets)
+        if n != len(keys):
+            region_id = target.binding.regions[0].region_id
+            suffix_offsets = [{region_id: delta} for delta in offsets[n:]]
+            n += self.read_into(
+                keys[n:], suffix_offsets, target_manifest=target.placement
+            )
         return [target.payload_bytes] * n + [-1] * (len(keys) - n)
+
+    def _read_cached_prefix(
+        self, target: _Target, keys: Sequence[str], offsets: list[int]
+    ) -> int:
+        """Read a likely layout and its full prefix together, then retry mismatches."""
+        count = len(keys)
+        # Both scratch locks are held during this combined proof and payload read.
+        if not count or count * _HEADER.size > len(self._scratch):
+            return 0
+        with self._discover_lock, self._load_lock:
+            (component,) = target.placement.descriptor.components
+            layout_id = self._layout_hints.get(component)
+            plan = self._plans.get(layout_id) if layout_id is not None else None
+            if plan is None or plan.target is not target or not plan.templates:
+                return 0
+            nr = len(plan.ranges) * count
+            nb = plan.nbytes * count
+            if (
+                nr > self._limits.max_operations
+                or nb > self._limits.max_bytes
+                or nr + count > self._limits.max_batch_operations
+                or nb + count * _HEADER.size > self._limits.max_batch_bytes
+            ):
+                return 0
+            # A missing page can truncate discovery before repeated slots.
+            # Only speculate when the entire batch is disjoint even if all hit.
+            region = target.binding.regions[0]
+            starts = sorted(offsets)
+            extent = target.end_address - region.address
+            if any(a + extent > b for a, b in pairwise(starts)):
+                return 0
+            # This fast path already proved that the single bound region's
+            # destination envelopes are disjoint. Reuse one compiled plan.
+            (vector,) = plan.templates
+            store = target.templates
+            prefix = store.template((0,), (0,), (_HEADER.size,))
+            tag_offsets = range(0, count * _HEADER.size, _HEADER.size)
+            # Payloads and proofs share key order but have independent destinations.
+            aliases = [""] * (2 * count)
+            aliases[::2] = aliases[1::2] = keys
+            translations = [0] * (2 * count)
+            translations[::2] = (
+                [d + vector.origin for d in offsets] if vector.origin else offsets
+            )
+            translations[1::2] = tag_offsets
+            snapshot = store.bind_routes(dict.fromkeys(keys, plan.object_bytes))
+            complete = store.read_templates(
+                snapshot,
+                [vector.handle, prefix] * count,
+                [region.address, self._address],
+                [0, 1] * count,
+                aliases,
+                translations,
+            )
+            if (
+                all(complete)
+                and self._scratch[: count * _HEADER.size].tobytes()
+                == plan.prefix * count
+            ):
+                return count
+            expected = memoryview(plan.prefix)
+            for i, start in enumerate(tag_offsets):
+                if (
+                    not complete[2 * i]
+                    or not complete[2 * i + 1]
+                    or self._scratch[start : start + _HEADER.size] != expected
+                ):
+                    return i
+            return count
 
     def read_into(
         self,
@@ -337,7 +433,7 @@ class GatherPageReader:
                     snapshot = target.store.prepare_get_into_ranges_snapshot(
                         list(dict.fromkeys(batch))
                     )
-                offsets = [[i * GATHER_HEADER_BYTES] for i in range(len(batch))]
+                offsets = [[i * _HEADER.size] for i in range(len(batch))]
                 results = target.store.get_into_ranges_from_snapshot(
                     snapshot,
                     [self._address],
@@ -348,14 +444,17 @@ class GatherPageReader:
                 )
                 if len(results) != 1 or len(results[0]) != len(batch):
                     raise ValueError("unexpected Gather header result shape")
+                # Body reads reuse the discovery buffer. Preserve every prefix
+                # from this snapshot before resolving the first cache miss.
+                prefixes = bytes(self._scratch[: len(batch) * _HEADER.size])
                 for key, (offset,), received in zip(batch, offsets, results[0]):
+                    prefix = (
+                        prefixes[offset : offset + _HEADER.size]
+                        if received == [_HEADER.size]
+                        else None
+                    )
                     page = self._read_page_manifest(
-                        target,
-                        key,
-                        snapshot,
-                        offset,
-                        received == [_HEADER.size],
-                        guessed,
+                        target, key, snapshot, prefix, guessed
                     )
                     if page is None:
                         return tuple(pages)
@@ -379,15 +478,19 @@ class GatherPageReader:
         with self._load_lock:
             plans, range_count, payload_bytes = self._plan_batch(target, pages)
             if (
-                isinstance(target.store, _PreparedRanges)
-                and len(pages) <= self._tag_slots
+                len(pages) <= self._tag_slots
                 and range_count + len(pages) <= self._limits.max_batch_operations
                 and payload_bytes + len(pages) * _TAG_BYTES
                 <= self._limits.max_batch_bytes
                 and all(plan.templates for plan in plans)
             ):
                 return self._read_templates(
-                    target, target.store, pages, plans, offsets, cancelled
+                    target,
+                    target.templates,
+                    [p.key for p in pages],
+                    plans,
+                    offsets,
+                    cancelled,
                 )
             records = self._bind_destination_ranges(target, plans, offsets)
             success = [True] * len(pages)
@@ -417,11 +520,10 @@ class GatherPageReader:
         target: _Target,
         key: str,
         snapshot: object,
-        slot: int,
-        complete: bool,
+        prefix: bytes | None,
         guessed: int,
     ) -> GatherPage | None:
-        if not complete:
+        if prefix is None:
             if not isinstance(target.store, _PreparedRanges):
                 return None
             # A page with a different header capacity might still exist.
@@ -434,16 +536,13 @@ class GatherPageReader:
                     (target.store.prepare_get_into_ranges_snapshot([key]),), candidates
                 )
             for candidate in candidates:
-                if self._read_header_slice(
-                    target, candidate, key, slot, 0, _HEADER.size
-                ):
+                if self._read_header_slice(target, candidate, key, 0, _HEADER.size):
                     snapshot = candidate
+                    prefix = bytes(self._scratch[: _HEADER.size])
                     break
             else:
                 return None
-        block = self._scratch[slot : slot + GATHER_HEADER_BYTES]
-        size = _body_length(block)
-        prefix = bytes(block[: _HEADER.size])
+        size = _body_length(prefix)
         cached = self._headers.get(prefix)
         if cached is not None:
             if (
@@ -459,10 +558,10 @@ class GatherPageReader:
         for offset in range(0, size, GATHER_HEADER_BYTES):
             length = min(GATHER_HEADER_BYTES, size - offset)
             if not self._read_header_slice(
-                target, snapshot, key, slot, _HEADER.size + offset, length
+                target, snapshot, key, _HEADER.size + offset, length
             ):
                 return None
-            body.extend(block[:length])
+            body.extend(self._scratch[:length])
         manifest = self._parse_manifest(target, prefix, bytes(body))
         self._headers[prefix] = manifest
         if len(self._headers) > 64:
@@ -474,12 +573,11 @@ class GatherPageReader:
         target: _Target,
         snapshot: object,
         key: str,
-        slot: int,
         offset: int,
         size: int,
     ) -> bool:
         result = target.store.get_into_ranges_from_snapshot(
-            snapshot, [self._address], [[key]], [[[slot]]], [[[offset]]], [[[size]]]
+            snapshot, [self._address], [[key]], [[[0]]], [[[offset]]], [[[size]]]
         )
         return result == [[[size]]]
 
@@ -526,6 +624,12 @@ class GatherPageReader:
                     "Gather range count or byte count exceeds transfer limit"
                 )
             plans.append(plan)
+        # Mixed batches should discover their prefixes before reading payloads.
+        (component,) = target.placement.descriptor.components
+        if all(plan is plans[0] for plan in plans):
+            self._layout_hints[component] = pages[0].manifest.layout.layout_id
+        else:
+            self._layout_hints.pop(component, None)
         return plans, operations, nbytes
 
     def _plan_page(self, target: _Target, manifest: KVCacheStoreManifest) -> _PagePlan:
@@ -570,12 +674,18 @@ class GatherPageReader:
         nbytes = sum(r.nbytes for r in absolute)
         templates = ()
         if (
-            isinstance(target.store, _PreparedRanges)
-            and len(absolute) + 1 <= self._limits.max_batch_operations
+            len(absolute) + 1 <= self._limits.max_batch_operations
             and nbytes + _TAG_BYTES <= self._limits.max_batch_bytes
         ):
-            templates = _compile_regions(target.store, absolute)
-        result = _PagePlan(header[:_TAG_BYTES], bases[-1], absolute, nbytes, templates)
+            templates = _compile_regions(target.templates, absolute)
+        result = _PagePlan(
+            target,
+            header[: _HEADER.size],
+            bases[-1],
+            absolute,
+            nbytes,
+            templates,
+        )
         self._plans[layout.layout_id] = result
         if len(self._plans) > 64:
             self._plans.popitem(last=False)
@@ -584,8 +694,8 @@ class GatherPageReader:
     def _read_templates(
         self,
         target: _Target,
-        store: _PreparedRanges,
-        pages: Sequence[GatherPage],
+        store: _PreparedRanges | SnapshotRangeTemplates,
+        keys: Sequence[str],
         plans: Sequence[_PagePlan],
         offsets: Sequence[Mapping[str, int]],
         cancelled: Callable[[], bool] | None,
@@ -599,10 +709,10 @@ class GatherPageReader:
         translations: list[int] = []
         stops: list[int] = []
         spans: list[tuple[int, int]] = []
-        proof_template = store.template((0,), (0,), (_TAG_BYTES,))
-        for i, (page, plan, deltas) in enumerate(
-            zip(pages, plans, offsets, strict=True)
-        ):
+        proof_bytes = _TAG_BYTES
+        proof_base = self._tag_start
+        proof_template = store.template((0,), (0,), (proof_bytes,))
+        for i, (key, plan, deltas) in enumerate(zip(keys, plans, offsets, strict=True)):
             if deltas.keys() != target.regions.keys():
                 raise ValueError("Gather destination regions differ from binding")
             for t in plan.templates:
@@ -617,22 +727,18 @@ class GatherPageReader:
                 spans.extend((address + lo, address + hi) for lo, hi in t.spans)
                 templates.append(t.handle)
                 regions.append(region_ids[t.region_id])
-                aliases.append(page.key)
+                aliases.append(key)
                 translations.append(delta + t.origin)
             templates.append(proof_template)
             regions.append(len(pointers) - 1)
-            aliases.append(page.key)
-            translations.append(self._tag_start + i * _TAG_BYTES)
+            aliases.append(key)
+            translations.append(proof_base + i * proof_bytes)
             stops.append(len(templates))
         _check_disjoint(spans, "Gather page destinations")
         if cancelled is not None and cancelled():
             return 0
         snapshot = store.bind_routes(
-            {
-                page.key: plan.object_bytes
-                for page, plan in zip(pages, plans, strict=True)
-            },
-            None,
+            {key: plan.object_bytes for key, plan in zip(keys, plans, strict=True)},
         )
         complete = store.read_templates(
             snapshot, templates, pointers, regions, aliases, translations
@@ -641,15 +747,15 @@ class GatherPageReader:
             return 0
         start = 0
         for i, stop in enumerate(stops):
-            tag_start = self._tag_start + i * _TAG_BYTES
+            tag_start = proof_base + i * proof_bytes
             if (
                 not all(complete[start:stop])
-                or bytes(self._scratch[tag_start : tag_start + _TAG_BYTES])
-                != plans[i].tag
+                or bytes(self._scratch[tag_start : tag_start + proof_bytes])
+                != plans[i].prefix[:proof_bytes]
             ):
                 return i
             start = stop
-        return len(pages)
+        return len(keys)
 
     def _bind_destination_ranges(
         self,
@@ -745,5 +851,6 @@ class GatherPageReader:
         for j, i in enumerate(selected):
             start = self._tag_start + j * _TAG_BYTES
             success[i] &= (
-                bytes(self._scratch[start : start + _TAG_BYTES]) == plans[i].tag
+                bytes(self._scratch[start : start + _TAG_BYTES])
+                == plans[i].prefix[:_TAG_BYTES]
             )

@@ -103,6 +103,54 @@ def gather_range_store(
     )
 
 
+class SnapshotRangeTemplates:
+    """Translate a cached page template by moving its registered base pointer."""
+
+    def __init__(self, store: RangeStore) -> None:
+        self.store = store
+
+    @staticmethod
+    def template(
+        destinations: tuple[int, ...], sources: tuple[int, ...], sizes: tuple[int, ...]
+    ) -> object:
+        return [list(destinations)], [list(sources)], [list(sizes)]
+
+    def bind_routes(self, sizes: dict[str, int]) -> object:
+        return self.store.prepare_get_into_ranges_snapshot(list(sizes))
+
+    def read_templates(
+        self,
+        snapshot: object,
+        templates: list[object],
+        pointers: list[int],
+        regions: list[int],
+        aliases: list[str],
+        translations: list[int],
+    ) -> Sequence[bool]:
+        vectors = cast(
+            list[tuple[list[list[int]], list[list[int]], list[list[int]]]], templates
+        )
+        sizes = [lengths for _, _, lengths in vectors]
+        result = self.store.get_into_ranges_from_snapshot(
+            snapshot,
+            [
+                pointers[i] + delta
+                for i, delta in zip(regions, translations, strict=True)
+            ],
+            [[key] for key in aliases],
+            [dst for dst, _, _ in vectors],
+            [src for _, src, _ in vectors],
+            sizes,
+        )
+        if result == sizes:
+            return [True] * len(sizes)
+        if len(result) != len(sizes) or any(len(group) != 1 for group in result):
+            raise ValueError("Store range result count differs")
+        return [
+            actual == expected for actual, expected in zip(result, sizes, strict=True)
+        ]
+
+
 class _PreparedRanges:
     def __init__(self, store: PreparedRangeStore, page_bytes: int) -> None:
         self.store = store
