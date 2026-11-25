@@ -37,6 +37,16 @@ enum StoreBackend {
     Dummy(DummySession),
 }
 
+fn extract_put_value(value: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+    // The linker gather already produced contiguous bytes. PyO3's generic
+    // Vec<u8> extractor iterates the sequence one Python integer at a time.
+    if let Ok(bytes) = value.downcast_exact::<PyBytes>() {
+        Ok(bytes.as_bytes().to_vec())
+    } else {
+        value.extract()
+    }
+}
+
 // Callers hold the registered allocation through the synchronous platform
 // copy. Device addresses must never be dereferenced as Rust byte slices.
 fn copy_linker_range(dst: *mut u8, src: *const u8, size: usize) -> PyResult<()> {
@@ -340,7 +350,7 @@ impl PyMooncakeDistributedStore {
     fn put(
         &self,
         key: &str,
-        value: Vec<u8>,
+        #[pyo3(from_py_with = extract_put_value)] value: Vec<u8>,
         tenant: Option<&str>,
         replica_count: Option<usize>,
         preferred_segment: Option<String>,
