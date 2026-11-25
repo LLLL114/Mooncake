@@ -17,6 +17,7 @@ mooncake-store-client = { path = "../mooncake-store-client" }
 mooncake-store-core = { path = "../mooncake-store-core" }
 mooncake-store-rs-runtime = { path = "../mooncake-store-rs-runtime" }
 mooncake-store-rs-tensor = { path = "../mooncake-store-rs-tensor" }
+mooncake-store-rs-transport-sys = { path = "../mooncake-store-rs-transport-sys" }
 pyo3.workspace = true
 tracing.workspace = true
 

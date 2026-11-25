@@ -6,6 +6,7 @@ from concurrent.futures import Future
 import gc
 import importlib
 import json
+import operator
 import os
 import queue
 import threading
@@ -35,6 +36,8 @@ _CACHE_STATUS_LIST = "status_list"
 _CACHE_BYTES = "bytes"
 _CACHE_BYTES_LIST = "bytes_list"
 _CACHE_BOOL = "bool"
+_INVALID_PARAMS = -600
+_OBJECT_NOT_FOUND = -704
 
 # Python compatibility policy: cache data-plane failures degrade to misses or
 # failed cache operations. Non-cache control-plane methods stay strict.
@@ -277,6 +280,8 @@ class MooncakeDistributedStore:
         self._worker = None
         self._lock = threading.RLock()
         self._registered_buffers: dict[int, int] = {}
+        self._device_buffers: dict[int, int] = {}
+        self._read_sessions: dict[str, bytes] = {}
         self._default_domain: str | None = None
         self._default_object_set: str | None = None
 
@@ -404,7 +409,7 @@ class MooncakeDistributedStore:
             protocol=args[4] if len(args) > 4 else None,
             setup_kwargs=kwargs,
         )
-        result = self._invoke("setup", *args, **kwargs)
+        result = self._replace_backend("setup", *args, **kwargs)
         _logger.info("mooncake-store-py ready: stable_id=%s", kwargs.get("stable_id"))
         _start_metrics_server_from_env()
         return result
@@ -424,7 +429,7 @@ class MooncakeDistributedStore:
                 "worker_scope": worker_scope,
             }
         )
-        return self._invoke(
+        return self._replace_backend(
             "setup_dummy",
             mem_pool_size,
             local_buffer_size,
@@ -433,31 +438,45 @@ class MooncakeDistributedStore:
             worker_scope=kwargs.get("worker_scope"),
         )
 
+    def _replace_backend(self, name, *args, **kwargs):
+        with self._lock:
+            result = self._invoke(name, *args, **kwargs)
+            if result == 0:
+                self._registered_buffers = {}
+                self._device_buffers = {}
+                self._read_sessions = {}
+            return result
+
     def close(self) -> None:
         with self._lock:
             self._registered_buffers.clear()
-        try:
-            self._invoke("close")
-        finally:
-            if self._worker is not None:
-                self._worker.close()
-            self._default_domain = None
-            self._default_object_set = None
+            self._device_buffers.clear()
+            self._read_sessions.clear()
+            try:
+                self._invoke("close")
+            finally:
+                if self._worker is not None:
+                    self._worker.close()
+                self._default_domain = None
+                self._default_object_set = None
 
     def register_buffer(self, buffer_ptr: int, size: int):
-        result = self._invoke_cache("register_buffer", buffer_ptr, size)
-        if result == 0:
-            with self._lock:
+        with self._lock:
+            result = self._invoke_cache("register_buffer", buffer_ptr, size)
+            if result == 0:
                 self._registered_buffers[int(buffer_ptr)] = int(size)
-        return result
+                if not _native._is_host_buffer(buffer_ptr):
+                    self._device_buffers[int(buffer_ptr)] = int(size)
+            return result
 
     def unregister_buffer(self, buffer_ptr: int, size: int | None = None):
-        resolved_size = self._resolve_registered_size(buffer_ptr, size)
-        result = self._invoke_cache("unregister_buffer", buffer_ptr, resolved_size)
-        if result == 0:
-            with self._lock:
+        with self._lock:
+            resolved_size = self._resolve_registered_size(buffer_ptr, size)
+            result = self._invoke_cache("unregister_buffer", buffer_ptr, resolved_size)
+            if result == 0:
                 self._registered_buffers.pop(int(buffer_ptr), None)
-        return result
+                self._device_buffers.pop(int(buffer_ptr), None)
+            return result
 
     def put(self, key: str, value, *, tenant: str | None = None, config=None):
         result = self._invoke_cache(
@@ -517,6 +536,10 @@ class MooncakeDistributedStore:
         return self.batch_put(keys=keys, values=values, tenant=tenant, config=config)
 
     def batch_put_from(self, *args, tenant: str | None = None, config=None):
+        if len(args) == 4:
+            if config is not None:
+                raise TypeError("config was supplied twice")
+            args, config = args[:3], args[3]
         if len(args) == 1:
             items = _normalize_pointer_items(args[0])
             result = self._invoke_cache(
@@ -530,6 +553,16 @@ class MooncakeDistributedStore:
             return statuses
         if len(args) == 3:
             keys, buffer_ptrs, sizes = _normalize_raw_batch_args(*args)
+            # Single-fragment pools use the linker's flat pointer overload.
+            if self._device_buffers:
+                result = self.batch_put_from_multi_buffers(
+                    keys,
+                    [[ptr] for ptr in buffer_ptrs],
+                    [[size] for size in sizes],
+                    tenant=tenant,
+                    config=config,
+                )
+                return _coerce_batch_status_result(result, len(keys))
             result = self._invoke_cache(
                 "batch_put_from_raw",
                 keys,
@@ -551,6 +584,10 @@ class MooncakeDistributedStore:
         tenant: str | None = None,
         config=None,
     ):
+        if len(args) == 4:
+            if config is not None:
+                raise TypeError("config was supplied twice")
+            args, config = args[:3], args[3]
         if len(args) == 1:
             items = list(args[0])
             if _items_use_bytes_payloads(items):
@@ -562,28 +599,42 @@ class MooncakeDistributedStore:
                     **_replication_kwargs(config),
                 )
             keys, all_buffer_ptrs, all_sizes = _normalize_descriptor_items(items)
-            return self._invoke_cache(
-                "batch_put_from_multi_buffers_raw",
-                keys,
-                all_buffer_ptrs,
-                all_sizes,
-                fallback_count=len(keys),
-                tenant=tenant,
-                **_replication_kwargs(config),
-            )
-        if len(args) == 3:
+        elif len(args) == 3:
             keys, all_buffer_ptrs, all_sizes = _normalize_raw_multi_buffer_args(*args)
-            return self._invoke_cache(
-                "batch_put_from_multi_buffers_raw",
-                keys,
-                all_buffer_ptrs,
-                all_sizes,
-                fallback_count=len(keys),
-                tenant=tenant,
-                **_replication_kwargs(config),
+        else:
+            raise TypeError(
+                "batch_put_from_multi_buffers expects items or (keys, all_buffer_ptrs, all_sizes[, config])"
             )
-        raise TypeError(
-            "batch_put_from_multi_buffers expects items or (keys, all_buffer_ptrs, all_sizes)"
+        with self._lock:
+            if self._device_buffers and any(
+                base <= ptr < base + capacity
+                for ptrs in all_buffer_ptrs
+                for ptr in ptrs
+                for base, capacity in self._device_buffers.items()
+            ):
+                # The native raw write path borrows host slices.
+                results = []
+                for key, ptrs, lengths in zip(keys, all_buffer_ptrs, all_sizes):
+                    ranges = self._registered_ranges(ptrs, lengths)
+                    if ranges is None:
+                        results.append(_INVALID_PARAMS)
+                        continue
+                    try:
+                        value = _native._gather_linker_buffers(ranges)
+                    except RuntimeError:
+                        _logger.exception("linker gather failed for %s", key)
+                        results.append(-1)
+                        continue
+                    results.append(self.put(key, value, tenant=tenant, config=config))
+                return results
+        return self._invoke_cache(
+            "batch_put_from_multi_buffers_raw",
+            keys,
+            all_buffer_ptrs,
+            all_sizes,
+            fallback_count=len(keys),
+            tenant=tenant,
+            **_replication_kwargs(config),
         )
 
     def batch_get(self, keys: Sequence[str], *, tenant: str | None = None):
@@ -652,6 +703,80 @@ class MooncakeDistributedStore:
 
     def get(self, key: str, *, tenant: str | None = None):
         return self._invoke_cache("get", key, tenant=tenant)
+
+    def _registered_ranges(self, pointers, sizes):
+        if len(pointers) != len(sizes):
+            return None
+        ranges = [
+            (operator.index(p), operator.index(s)) for p, s in zip(pointers, sizes)
+        ]
+        for ptr, size in ranges:
+            if (
+                ptr < 0
+                or size < 0
+                or (
+                    size
+                    and not any(
+                        base <= ptr and ptr + size <= base + capacity
+                        for base, capacity in self._registered_buffers.items()
+                    )
+                )
+            ):
+                return None
+        return ranges
+
+    def batch_get_session_start(self, keys):
+        """Hold an immutable object snapshot until session end or store close."""
+        keys = list(keys)
+        results = {}
+        with self._lock:
+            for key in dict.fromkeys(keys):
+                if key not in self._read_sessions:
+                    try:
+                        self._read_sessions[key] = self._invoke("get", key, tenant=None)
+                    except KeyError:
+                        results[key] = _OBJECT_NOT_FOUND
+                    except RuntimeError:
+                        _logger.exception(
+                            "opening linker read session failed for %s", key
+                        )
+                        results[key] = -1
+            return [results.get(key, 0) for key in keys]
+
+    def batch_get_into_multi_buffer_ranges(self, keys, buffers, sizes, src_offsets):
+        if not (len(keys) == len(buffers) == len(sizes) == len(src_offsets)):
+            return [_INVALID_PARAMS] * len(keys)
+        results = []
+        with self._lock:
+            for key, ptrs, lengths, offsets in zip(keys, buffers, sizes, src_offsets):
+                value = self._read_sessions.get(key)
+                ranges = self._registered_ranges(ptrs, lengths)
+                if value is None or ranges is None or len(ranges) != len(offsets):
+                    results.append(_INVALID_PARAMS)
+                    continue
+                fragments = [
+                    (ptr, size, operator.index(offset))
+                    for (ptr, size), offset in zip(ranges, offsets)
+                ]
+                if any(
+                    off < 0 or off + size > len(value) for _, size, off in fragments
+                ):
+                    results.append(_INVALID_PARAMS)
+                    continue
+                try:
+                    _native._scatter_linker_ranges(value, fragments)
+                except RuntimeError:
+                    _logger.exception("linker scatter failed for %s", key)
+                    results.append(-1)
+                else:
+                    results.append(sum(size for _, size in ranges))
+        return results
+
+    def batch_get_session_end(self, keys):
+        with self._lock:
+            for key in keys:
+                self._read_sessions.pop(key, None)
+        return 0
 
     def get_into(
         self,
@@ -1211,7 +1336,7 @@ class MooncakeDistributedStore:
             protocol=protocol,
             setup_kwargs=setup_kwargs,
         )
-        result = self._invoke(
+        result = self._replace_backend(
             "setup",
             local_hostname,
             str(transport_metadata_url),

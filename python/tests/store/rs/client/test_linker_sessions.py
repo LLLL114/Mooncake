@@ -1,0 +1,79 @@
+"""Run with a Store-RS build and MC_TEST_REDIS_URL pointing to a test Redis."""
+
+import os
+import uuid
+
+import pytest
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_linker_session_round_trip(device):
+    url = os.environ.get("MC_TEST_REDIS_URL")
+    if not url or os.environ.get("MOONCAKE_STORE_BACKEND") != "rs":
+        pytest.skip("requires Store-RS and MC_TEST_REDIS_URL")
+    torch = pytest.importorskip("torch")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from mooncake.store import MooncakeDistributedStore, ReplicateConfig
+
+    store = MooncakeDistributedStore()
+    scope = f"linker-{uuid.uuid4().hex}"
+    try:
+        assert (
+            store.setup(
+                "127.0.0.1",
+                "P2PHANDSHAKE",
+                32 << 20,
+                8 << 20,
+                "tcp",
+                "",
+                url,
+                keyspace=scope,
+                stable_id=scope,
+                transport_backend="classic_te",
+            )
+            == 0
+        )
+        src = torch.arange(16, dtype=torch.uint8, device=device)
+        dst = torch.full_like(src, 255)
+        if device == "cuda":
+            torch.cuda.synchronize()
+        sp, dp = src.data_ptr(), dst.data_ptr()
+        assert store.register_buffer(sp, 16) == store.register_buffer(dp, 16) == 0
+        keys = ["page"]
+        assert list(
+            store.batch_put_from(["flat"], [sp + 1], [2], ReplicateConfig())
+        ) == [0]
+        assert store.get("flat") == bytes([1, 2])
+        assert store.batch_put_from_multi_buffers(
+            keys, [[sp + 8, sp]], [[8, 8]], ReplicateConfig()
+        ) == [0]
+        assert store.batch_get_session_start(["page", "missing", "page"]) == [
+            0,
+            -704,
+            0,
+        ]
+        assert store.remove("page") == 0
+        scatter = store.batch_get_into_multi_buffer_ranges
+        assert scatter(keys, [[dp + 2, dp + 8]], [[3, 4]], [[10, 1]]) == [7]
+        assert scatter(keys, [[dp + 12]], [[3]], [[5]]) == [3]
+        expected = [255] * 16
+        expected[2:5] = [2, 3, 4]
+        expected[8:15] = list(range(9, 16))
+        assert dst.tolist() == expected
+        assert scatter(keys, [[dp, dp + 15]], [[1, 2]], [[0, 0]]) == [-600]
+        assert scatter(keys, [[dp]], [[1]], [[16]]) == [-600]
+        assert scatter(keys, [[dp]], [[]], [[0]]) == [-600]
+        assert dst[0].item() == 255
+        assert store.unregister_buffer(dp) == 0
+        assert scatter(keys, [[dp]], [[1]], [[0]]) == [-600]
+        assert store.batch_get_session_end(["page", "missing", "page"]) == 0
+        assert scatter(keys, [[]], [[]], [[]]) == [-600]
+        assert store.put("page", b"new") == 0
+        assert store.batch_get_session_start(keys) == [0]
+        assert scatter(keys, [[sp]], [[3]], [[0]]) == [3]
+        assert src[:3].tolist() == list(b"new")
+        assert store.batch_get_session_end(keys) == 0
+        assert store.unregister_buffer(sp) == 0
+    finally:
+        store.close()

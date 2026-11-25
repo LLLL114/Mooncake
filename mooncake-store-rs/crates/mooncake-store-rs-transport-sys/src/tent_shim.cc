@@ -18,6 +18,17 @@
 #include <limits>
 #include <mutex>
 
+extern "C" int mooncake_tent_platform_is_host(void* ptr) {
+    return mooncake::tent::Platform::getLoader().getMemoryType(ptr) ==
+           mooncake::tent::MTYPE_CPU;
+}
+
+extern "C" int mooncake_tent_platform_copy(void* dst, const void* src,
+                                           size_t size) {
+    auto& platform = mooncake::tent::Platform::getLoader();
+    return platform.copy(dst, const_cast<void*>(src), size).ok() ? 0 : -1;
+}
+
 extern "C" int mooncake_tent_platform_free_memory(void* addr, size_t size) {
     if (addr == nullptr) {
         return -1;
