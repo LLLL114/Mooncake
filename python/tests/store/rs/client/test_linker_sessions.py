@@ -40,6 +40,25 @@ def test_linker_session_round_trip(device):
             torch.cuda.synchronize()
         sp, dp = src.data_ptr(), dst.data_ptr()
         assert store.register_buffer(sp, 16) == store.register_buffer(dp, 16) == 0
+        if device == "cuda":
+            producer = torch.cuda.Stream()
+            for form, value in [("flat", 41), ("multi", 73), ("items", 92)]:
+                key = f"async-{form}"
+                with torch.cuda.stream(producer):
+                    torch.cuda._sleep(80_000_000)
+                    src.fill_(value)
+                assert not producer.query()
+                if form == "flat":
+                    status = store.batch_put_from([key], [sp], [16])
+                elif form == "multi":
+                    status = store.batch_put_from_multi_buffers(
+                        [key], [[sp + 8, sp]], [[8, 8]]
+                    )
+                else:
+                    status = store.batch_put_from([(key, sp, 16)])
+                assert list(status) == [0]
+                assert store.get(key) == bytes([value]) * 16
+            src.copy_(torch.arange(16, dtype=src.dtype, device=device))
         keys = ["page"]
         assert list(
             store.batch_put_from(["flat"], [sp + 1], [2], ReplicateConfig())
@@ -65,8 +84,19 @@ def test_linker_session_round_trip(device):
         assert scatter(keys, [[dp]], [[1]], [[16]]) == [-600]
         assert scatter(keys, [[dp]], [[]], [[0]]) == [-600]
         assert dst[0].item() == 255
+        assert store.put("page", b"replacement") == 0
+        assert store.batch_get_session_start(["missing", "page", "page"]) == [
+            -704,
+            0,
+            0,
+        ]
+        assert scatter(keys, [[dp]], [[11]], [[0]]) == [11]
+        assert bytes(dst[:11].tolist()) == b"replacement"
         assert store.unregister_buffer(dp) == 0
         assert scatter(keys, [[dp]], [[1]], [[0]]) == [-600]
+        assert store.remove("page") == 0
+        assert store.batch_get_session_start(keys) == [-704]
+        assert scatter(keys, [[sp]], [[1]], [[0]]) == [-600]
         assert store.batch_get_session_end(["page", "missing", "page"]) == 0
         assert scatter(keys, [[]], [[]], [[]]) == [-600]
         assert store.put("page", b"new") == 0

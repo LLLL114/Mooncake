@@ -56,6 +56,11 @@ fn _is_host_buffer(ptr: usize) -> bool {
 }
 
 #[pyfunction]
+fn _wait_for_gather_sources(py: Python<'_>, bases: Vec<usize>) -> bool {
+    py.allow_threads(|| mooncake_store_rs_transport_sys::tent::wait_for_gather_sources(&bases))
+}
+
+#[pyfunction]
 fn _gather_linker_buffers<'py>(
     py: Python<'py>,
     buffers: Vec<(usize, usize)>,
@@ -1603,6 +1608,7 @@ fn metrics_server_address() -> Option<String> {
 #[pymodule]
 fn _store_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_is_host_buffer, module)?)?;
+    module.add_function(wrap_pyfunction!(_wait_for_gather_sources, module)?)?;
     module.add_function(wrap_pyfunction!(_gather_linker_buffers, module)?)?;
     module.add_function(wrap_pyfunction!(_scatter_linker_ranges, module)?)?;
     module.add_class::<PyMooncakeDistributedStore>()?;

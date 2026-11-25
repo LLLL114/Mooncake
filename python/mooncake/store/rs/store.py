@@ -542,6 +542,11 @@ class MooncakeDistributedStore:
             args, config = args[:3], args[3]
         if len(args) == 1:
             items = _normalize_pointer_items(args[0])
+            if items and self._device_buffers:
+                keys, ptrs, sizes = zip(*items)
+                return self.batch_put_from(
+                    keys, ptrs, sizes, tenant=tenant, config=config
+                )
             result = self._invoke_cache(
                 "batch_put_from",
                 items,
@@ -606,12 +611,19 @@ class MooncakeDistributedStore:
                 "batch_put_from_multi_buffers expects items or (keys, all_buffer_ptrs, all_sizes[, config])"
             )
         with self._lock:
-            if self._device_buffers and any(
-                base <= ptr < base + capacity
-                for ptrs in all_buffer_ptrs
-                for ptr in ptrs
+            sources = [
+                base
                 for base, capacity in self._device_buffers.items()
-            ):
+                if any(
+                    base <= ptr < base + capacity
+                    for ptrs in all_buffer_ptrs
+                    for ptr in ptrs
+                )
+            ]
+            if sources:
+                if not _native._wait_for_gather_sources(sources):
+                    _logger.error("failed to synchronize linker gather sources")
+                    return [-1] * len(keys)
                 # The native raw write path borrows host slices.
                 results = []
                 for key, ptrs, lengths in zip(keys, all_buffer_ptrs, all_sizes):
@@ -726,21 +738,19 @@ class MooncakeDistributedStore:
         return ranges
 
     def batch_get_session_start(self, keys):
-        """Hold an immutable object snapshot until session end or store close."""
+        """Refresh each snapshot, invalidating any previous one on failure."""
         keys = list(keys)
         results = {}
         with self._lock:
             for key in dict.fromkeys(keys):
-                if key not in self._read_sessions:
-                    try:
-                        self._read_sessions[key] = self._invoke("get", key, tenant=None)
-                    except KeyError:
-                        results[key] = _OBJECT_NOT_FOUND
-                    except RuntimeError:
-                        _logger.exception(
-                            "opening linker read session failed for %s", key
-                        )
-                        results[key] = -1
+                self._read_sessions.pop(key, None)
+                try:
+                    self._read_sessions[key] = self._invoke("get", key, tenant=None)
+                except KeyError:
+                    results[key] = _OBJECT_NOT_FOUND
+                except RuntimeError:
+                    _logger.exception("opening linker read session failed for %s", key)
+                    results[key] = -1
             return [results.get(key, 0) for key in keys]
 
     def batch_get_into_multi_buffer_ranges(self, keys, buffers, sizes, src_offsets):

@@ -17,6 +17,35 @@
 #include <cstdlib>
 #include <limits>
 #include <mutex>
+#ifdef USE_CUDA
+#include <cuda.h>
+#include <unordered_set>
+#endif
+
+extern "C" int mooncake_tent_wait_for_gather_sources(const uintptr_t* bases,
+                                                     size_t count) {
+#ifdef USE_CUDA
+    // The raw-pointer API carries no producer stream. Wait for work already
+    // submitted to each source allocation's context before starting D2H.
+    std::unordered_set<CUcontext> waited;
+    for (size_t i = 0; i < count; ++i) {
+        CUcontext ctx = nullptr;
+        CUresult rc = cuPointerGetAttribute(&ctx, CU_POINTER_ATTRIBUTE_CONTEXT,
+                                            static_cast<CUdeviceptr>(bases[i]));
+        if (rc != CUDA_SUCCESS || !ctx) return -1;
+        if (!waited.insert(ctx).second) continue;
+        if (cuCtxPushCurrent(ctx) != CUDA_SUCCESS) return -1;
+        rc = cuCtxSynchronize();
+        CUcontext popped = nullptr;
+        if (cuCtxPopCurrent(&popped) != CUDA_SUCCESS || rc != CUDA_SUCCESS)
+            return -1;
+    }
+#else
+    (void)bases;
+    (void)count;
+#endif
+    return 0;
+}
 
 extern "C" int mooncake_tent_platform_is_host(void* ptr) {
     return mooncake::tent::Platform::getLoader().getMemoryType(ptr) ==
