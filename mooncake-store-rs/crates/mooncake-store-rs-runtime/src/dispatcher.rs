@@ -635,7 +635,20 @@ impl StoreDispatcher {
     }
 
     pub fn get_value(&self, key: String, tenant: Option<String>) -> Result<Vec<u8>, StoreError> {
-        let hot_cache = self.hot_cache.clone();
+        self.get_value_with_cache_policy(key, tenant, false)
+    }
+
+    pub fn get_value_with_cache_policy(
+        &self,
+        key: String,
+        tenant: Option<String>,
+        bypass_hot_cache: bool,
+    ) -> Result<Vec<u8>, StoreError> {
+        let hot_cache = if bypass_hot_cache {
+            None
+        } else {
+            self.hot_cache.clone()
+        };
         let scope = self.object_scope(tenant);
         self.run(move |client| execute_get_value(client, hot_cache.as_ref(), scope, key))
     }
@@ -1154,11 +1167,18 @@ fn execute_get(
         domain: DEFAULT_DOMAIN.to_string(),
         object_set: DEFAULT_OBJECT_SET.to_string(),
     };
-    match execute_get_value(client, hot_cache, scope, request.key) {
-        Ok(value) => pb::GetReply { status: 0, value },
+    let bypassed_hot_cache = request.bypass_hot_cache;
+    let cache = if bypassed_hot_cache { None } else { hot_cache };
+    match execute_get_value(client, cache, scope, request.key) {
+        Ok(value) => pb::GetReply {
+            status: 0,
+            value,
+            bypassed_hot_cache,
+        },
         Err(_) => pb::GetReply {
             status: -1,
             value: Vec::new(),
+            bypassed_hot_cache,
         },
     }
 }

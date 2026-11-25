@@ -745,7 +745,7 @@ class MooncakeDistributedStore:
             for key in dict.fromkeys(keys):
                 self._read_sessions.pop(key, None)
                 try:
-                    self._read_sessions[key] = self._invoke("get", key, tenant=None)
+                    self._read_sessions[key] = self._invoke("_get_session_value", key)
                 except KeyError:
                     results[key] = _OBJECT_NOT_FOUND
                 except RuntimeError:

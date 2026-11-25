@@ -401,22 +401,12 @@ impl PyMooncakeDistributedStore {
         key: &str,
         tenant: Option<&str>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let value = match self.backend_ref()? {
-            StoreBackend::Dummy(dummy) => {
-                let (status, value) =
-                    run_without_gil(move || dummy.get(key, tenant)).map_err(store_error_to_py)?;
-                if status != 0 {
-                    return Err(PyKeyError::new_err(format!(
-                        "dummy store get failed for key={key}"
-                    )));
-                }
-                value
-            }
-            StoreBackend::Real(dispatcher) => run_without_gil(move || {
-                dispatcher.get_value(key.to_string(), tenant.map(str::to_string))
-            })
-            .map_err(store_error_to_py)?,
-        };
+        let value = self.get_bytes_internal(key, tenant)?;
+        Ok(PyBytes::new(py, &value))
+    }
+
+    fn _get_session_value<'py>(&self, py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyBytes>> {
+        let value = self.read_bytes(key, None, true)?;
         Ok(PyBytes::new(py, &value))
     }
 
@@ -1650,10 +1640,21 @@ impl PyMooncakeDistributedStore {
     }
 
     pub(crate) fn get_bytes_internal(&self, key: &str, tenant: Option<&str>) -> PyResult<Vec<u8>> {
+        self.read_bytes(key, tenant, false)
+    }
+
+    fn read_bytes(
+        &self,
+        key: &str,
+        tenant: Option<&str>,
+        bypass_hot_cache: bool,
+    ) -> PyResult<Vec<u8>> {
         match self.backend_ref()? {
             StoreBackend::Dummy(dummy) => {
-                let (status, value) =
-                    run_without_gil(move || dummy.get(key, tenant)).map_err(store_error_to_py)?;
+                let (status, value) = run_without_gil(move || {
+                    dummy.get_with_cache_policy(key, tenant, bypass_hot_cache)
+                })
+                .map_err(store_error_to_py)?;
                 if status != 0 {
                     return Err(PyKeyError::new_err(format!(
                         "get_bytes_internal failed for key={key}"
@@ -1662,7 +1663,11 @@ impl PyMooncakeDistributedStore {
                 Ok(value)
             }
             StoreBackend::Real(dispatcher) => run_without_gil(move || {
-                dispatcher.get_value(key.to_string(), tenant.map(str::to_string))
+                dispatcher.get_value_with_cache_policy(
+                    key.to_string(),
+                    tenant.map(str::to_string),
+                    bypass_hot_cache,
+                )
             })
             .map_err(store_error_to_py),
         }

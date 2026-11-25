@@ -107,3 +107,42 @@ def test_linker_session_round_trip(device):
         assert store.unregister_buffer(sp) == 0
     finally:
         store.close()
+
+
+def test_session_refresh_bypasses_local_hot_cache(monkeypatch):
+    url = os.environ.get("MC_TEST_REDIS_URL")
+    if not url or os.environ.get("MOONCAKE_STORE_BACKEND") != "rs":
+        pytest.skip("requires Store-RS and MC_TEST_REDIS_URL")
+    from mooncake.store import MooncakeDistributedStore
+
+    monkeypatch.setenv("MC_STORE_LOCAL_HOT_CACHE_SIZE", str(4 << 20))
+    monkeypatch.setenv("MC_STORE_LOCAL_HOT_BLOCK_SIZE", str(64 << 10))
+    scope = f"linker-{uuid.uuid4().hex}"
+    reader, other = MooncakeDistributedStore(), MooncakeDistributedStore()
+    try:
+        for name, store in [("reader", reader), ("other", other)]:
+            result = store.setup(
+                "127.0.0.1",
+                "P2PHANDSHAKE",
+                32 << 20,
+                8 << 20,
+                "tcp",
+                "",
+                url,
+                keyspace=scope,
+                stable_id=f"{scope}-{name}",
+                local_segment_name=f"{scope}-{name}",
+                transport_backend="classic_te",
+            )
+            assert result == 0
+        assert reader.put("page", b"original") == 0
+        assert reader.get("page") == b"original"
+        assert reader.batch_get_session_start(["page"]) == [0]
+        assert other.remove("page") == 0
+        assert reader.batch_get_session_start(["page"]) == [-704]
+        assert reader.batch_get_into_multi_buffer_ranges(
+            ["page"], [[]], [[]], [[]]
+        ) == [-600]
+    finally:
+        other.close()
+        reader.close()
