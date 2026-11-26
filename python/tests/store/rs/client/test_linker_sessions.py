@@ -95,7 +95,7 @@ def test_linker_session_round_trip(device):
         assert store.unregister_buffer(dp) == 0
         assert scatter(keys, [[dp]], [[1]], [[0]]) == [-600]
         assert store.remove("page") == 0
-        assert store.batch_get_session_start(keys) == [-704]
+        assert store.batch_get_session_start(["missing", "page"]) == [-704, -704]
         assert scatter(keys, [[sp]], [[1]], [[0]]) == [-600]
         assert store.batch_get_session_end(["page", "missing", "page"]) == 0
         assert scatter(keys, [[]], [[]], [[]]) == [-600]
@@ -136,10 +136,12 @@ def test_session_refresh_bypasses_local_hot_cache(monkeypatch):
             )
             assert result == 0
         assert reader.put("page", b"original") == 0
+        assert reader.put("other-page", b"other") == 0
         assert reader.get("page") == b"original"
-        assert reader.batch_get_session_start(["page"]) == [0]
+        keys = ["page", "other-page", "page"]
+        assert reader.batch_get_session_start(keys) == [0, 0, 0]
         assert other.remove("page") == 0
-        assert reader.batch_get_session_start(["page"]) == [-704]
+        assert reader.batch_get_session_start(keys) == [-704, 0, -704]
         assert reader.batch_get_into_multi_buffer_ranges(
             ["page"], [[]], [[]], [[]]
         ) == [-600]

@@ -281,7 +281,7 @@ class MooncakeDistributedStore:
         self._lock = threading.RLock()
         self._registered_buffers: dict[int, int] = {}
         self._device_buffers: dict[int, int] = {}
-        self._read_sessions: dict[str, bytes] = {}
+        self._read_sessions: dict[str, _native._ReadSnapshot] = {}
         self._default_domain: str | None = None
         self._default_object_set: str | None = None
 
@@ -740,10 +740,23 @@ class MooncakeDistributedStore:
     def batch_get_session_start(self, keys):
         """Refresh each snapshot, invalidating any previous one on failure."""
         keys = list(keys)
+        unique = list(dict.fromkeys(keys))
         results = {}
         with self._lock:
-            for key in dict.fromkeys(keys):
+            for key in unique:
                 self._read_sessions.pop(key, None)
+            values = None
+            if len(unique) > 1:
+                try:
+                    values = self._invoke("_batch_get_session_values", unique)
+                except (KeyError, RuntimeError):
+                    values = None
+            for i, key in enumerate(unique):
+                # A mixed batch encodes misses as empty buffers. Resolve
+                # those keys separately to distinguish empty objects/errors.
+                if values is not None and values[i]:
+                    self._read_sessions[key] = values[i]
+                    continue
                 try:
                     self._read_sessions[key] = self._invoke("_get_session_value", key)
                 except KeyError:

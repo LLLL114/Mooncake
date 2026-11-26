@@ -89,8 +89,26 @@ fn _gather_linker_buffers<'py>(
     })
 }
 
+// Keep the store's owned read buffer alive across layer groups without copying
+// the entire object into a second Python bytes allocation at session start.
+#[pyclass(name = "_ReadSnapshot", frozen)]
+struct ReadSnapshot {
+    value: Vec<u8>,
+}
+
+#[pymethods]
+impl ReadSnapshot {
+    fn __len__(&self) -> usize {
+        self.value.len()
+    }
+}
+
 #[pyfunction]
-fn _scatter_linker_ranges(value: &[u8], ranges: Vec<(usize, usize, usize)>) -> PyResult<()> {
+fn _scatter_linker_ranges(
+    snapshot: &ReadSnapshot,
+    ranges: Vec<(usize, usize, usize)>,
+) -> PyResult<()> {
+    let value = &snapshot.value;
     for (ptr, size, offset) in ranges {
         let src = value
             .get(offset..)
@@ -415,9 +433,25 @@ impl PyMooncakeDistributedStore {
         Ok(PyBytes::new(py, &value))
     }
 
-    fn _get_session_value<'py>(&self, py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyBytes>> {
-        let value = self.read_bytes(key, None, true)?;
-        Ok(PyBytes::new(py, &value))
+    fn _get_session_value(&self, key: &str) -> PyResult<ReadSnapshot> {
+        Ok(ReadSnapshot {
+            value: self.read_bytes(key, None, true)?,
+        })
+    }
+
+    fn _batch_get_session_values(&self, keys: Vec<String>) -> PyResult<Option<Vec<ReadSnapshot>>> {
+        let StoreBackend::Real(dispatcher) = self.backend_ref()? else {
+            // Dummy daemons only guarantee an uncached snapshot on the single-key RPC.
+            return Ok(None);
+        };
+        let values = run_without_gil(move || dispatcher.batch_get_session_values(keys))
+            .map_err(store_error_to_py)?;
+        Ok(Some(
+            values
+                .into_iter()
+                .map(|value| ReadSnapshot { value })
+                .collect(),
+        ))
     }
 
     #[pyo3(signature = (key, *, tenant = None))]
@@ -1607,6 +1641,7 @@ fn metrics_server_address() -> Option<String> {
 
 #[pymodule]
 fn _store_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<ReadSnapshot>()?;
     module.add_function(wrap_pyfunction!(_is_host_buffer, module)?)?;
     module.add_function(wrap_pyfunction!(_wait_for_gather_sources, module)?)?;
     module.add_function(wrap_pyfunction!(_gather_linker_buffers, module)?)?;

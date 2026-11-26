@@ -663,6 +663,11 @@ impl StoreDispatcher {
         self.run(move |client| execute_batch_get_values(client, hot_cache.as_ref(), scope, keys))
     }
 
+    pub fn batch_get_session_values(&self, keys: Vec<String>) -> Result<Vec<Vec<u8>>, StoreError> {
+        let scope = self.object_scope(None);
+        self.run(move |client| execute_batch_get_values(client, None, scope, keys))
+    }
+
     pub fn get_into_buffer(
         &self,
         key: String,
