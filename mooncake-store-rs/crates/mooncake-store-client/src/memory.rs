@@ -1375,7 +1375,7 @@ fn align_up(value: usize, alignment: usize) -> usize {
     value.saturating_add(mask) & !mask
 }
 
-fn is_host_memory_location(location: &str) -> bool {
+pub(crate) fn is_host_memory_location(location: &str) -> bool {
     location == "*" || parse_cpu_location(location).is_some()
 }
 

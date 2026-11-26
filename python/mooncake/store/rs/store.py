@@ -738,25 +738,28 @@ class MooncakeDistributedStore:
         return ranges
 
     def batch_get_session_start(self, keys):
-        """Refresh each snapshot, invalidating any previous one on failure."""
+        """Refresh each read handle. Local generation pins last until refresh, end or close."""
         keys = list(keys)
         unique = list(dict.fromkeys(keys))
         results = {}
         with self._lock:
             for key in unique:
                 self._read_sessions.pop(key, None)
-            values = None
-            if len(unique) > 1:
-                try:
-                    values = self._invoke("_batch_get_session_values", unique)
-                except (KeyError, RuntimeError):
-                    values = None
-            for i, key in enumerate(unique):
-                # A mixed batch encodes misses as empty buffers. Resolve
-                # those keys separately to distinguish empty objects/errors.
-                if values is not None and values[i]:
-                    self._read_sessions[key] = values[i]
-                    continue
+            if not unique:
+                return []
+            try:
+                values = self._invoke("_batch_get_session_values", unique)
+            except (KeyError, RuntimeError):
+                _logger.exception("querying linker read sessions failed")
+                return [-1] * len(keys)
+            if values is not None:
+                for key, (status, value) in zip(unique, values, strict=True):
+                    results[key] = status
+                    if status == 0:
+                        self._read_sessions[key] = value
+                return [results[key] for key in keys]
+            # Dummy daemons provide fresh snapshots through the single-key RPC.
+            for key in unique:
                 try:
                     self._read_sessions[key] = self._invoke("_get_session_value", key)
                 except KeyError:

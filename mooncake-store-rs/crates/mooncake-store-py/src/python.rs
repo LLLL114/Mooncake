@@ -17,7 +17,7 @@ use mooncake_store_client::{
     init_tracing as init_store_tracing, metrics_http_server_addr, render_prometheus_metrics,
     start_metrics_http_server, stop_metrics_http_server, MooncakeCompatibilityFacade,
     MultiBufferPutRequest, ObjectRef, OperationTracker, PutFromRequest, PutRequest,
-    ReadQueryResultCache, ReplicationPolicy, RouteControlMode,
+    ReadQueryResultCache, ReplicationPolicy, RouteControlMode, SessionReadValue,
 };
 use mooncake_store_core::{
     ClientLifecycleState, NamespaceScope, ObjectRoute, SegmentAnnouncement, SegmentName, StoreError,
@@ -89,17 +89,18 @@ fn _gather_linker_buffers<'py>(
     })
 }
 
-// Keep the store's owned read buffer alive across layer groups without copying
-// the entire object into a second Python bytes allocation at session start.
+// Keep the pinned allocation or owned fallback alive through synchronous scatter.
 #[pyclass(name = "_ReadSnapshot", frozen)]
 struct ReadSnapshot {
-    value: Vec<u8>,
+    value: SessionReadValue,
 }
+
+type SessionOpenResults = Vec<(i32, Option<ReadSnapshot>)>;
 
 #[pymethods]
 impl ReadSnapshot {
     fn __len__(&self) -> usize {
-        self.value.len()
+        self.value.as_slice().len()
     }
 }
 
@@ -108,7 +109,7 @@ fn _scatter_linker_ranges(
     snapshot: &ReadSnapshot,
     ranges: Vec<(usize, usize, usize)>,
 ) -> PyResult<()> {
-    let value = &snapshot.value;
+    let value = snapshot.value.as_slice();
     for (ptr, size, offset) in ranges {
         let src = value
             .get(offset..)
@@ -435,11 +436,11 @@ impl PyMooncakeDistributedStore {
 
     fn _get_session_value(&self, key: &str) -> PyResult<ReadSnapshot> {
         Ok(ReadSnapshot {
-            value: self.read_bytes(key, None, true)?,
+            value: self.read_bytes(key, None, true)?.into(),
         })
     }
 
-    fn _batch_get_session_values(&self, keys: Vec<String>) -> PyResult<Option<Vec<ReadSnapshot>>> {
+    fn _batch_get_session_values(&self, keys: Vec<String>) -> PyResult<Option<SessionOpenResults>> {
         let StoreBackend::Real(dispatcher) = self.backend_ref()? else {
             // Dummy daemons only guarantee an uncached snapshot on the single-key RPC.
             return Ok(None);
@@ -449,7 +450,14 @@ impl PyMooncakeDistributedStore {
         Ok(Some(
             values
                 .into_iter()
-                .map(|value| ReadSnapshot { value })
+                .map(|result| match result {
+                    Ok(value) => (0, Some(ReadSnapshot { value })),
+                    Err(StoreError::NotFound(_)) => (-704, None),
+                    Err(error) => {
+                        tracing::warn!(%error, "opening read session failed");
+                        (-1, None)
+                    }
+                })
                 .collect(),
         ))
     }
