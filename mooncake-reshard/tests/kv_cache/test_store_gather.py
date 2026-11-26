@@ -30,13 +30,18 @@ def _placement(*args, component=KVCacheComponent.KEY, **kwargs):
     )
 
 
+class FixedSnapshot(dict):
+    def freeze(self):
+        return True
+
+
 class Store:
     def __init__(self, objects):
         self.objects = objects
         self.reads = 0
 
     def prepare_get_into_ranges_snapshot(self, keys):
-        return {key: self.objects.get(key) for key in keys}
+        return FixedSnapshot({key: self.objects.get(key) for key in keys})
 
     def get_into_ranges_from_snapshot(
         self, snapshot, pointers, keys, dsts, srcs, sizes
@@ -237,6 +242,100 @@ def test_gather_batches_by_tag_slots_and_keeps_duplicate_keys():
     assert store.reads == reads + 1
 
 
+@pytest.mark.parametrize("mode", ["frozen", "expired", "legacy"])
+def test_split_page_cannot_mix_publications_with_the_same_manifest(mode):
+    placement = _placement("writer", ((0, 1, 2, 3),), 1)
+    manifest, wire = page(placement, FORMATS[0])
+    header = wire[:GATHER_HEADER_BYTES]
+    size = len(wire) - len(header)
+    old, new = (header + bytes([v]) * size for v in (11, 22))
+
+    class Snapshot(dict):
+        frozen = False
+
+        def freeze(self):
+            self.frozen = True
+            return True
+
+    class RepublishingStore(Store):
+        payload_calls = 0
+
+        def prepare_get_into_ranges_snapshot(self, keys):
+            data = super().prepare_get_into_ranges_snapshot(keys)
+            return dict(data) if mode == "legacy" else Snapshot(data)
+
+        def get_into_ranges_from_snapshot(
+            self, snapshot, pointers, keys, dsts, srcs, sizes
+        ):
+            if any(row and row[0] >= len(header) for group in srcs for row in group):
+                self.payload_calls += 1
+                if not getattr(snapshot, "frozen", False):
+                    snapshot.update(self.objects)
+                elif mode == "expired" and self.payload_calls > 1:
+                    snapshot["key"] = None
+                result = super().get_into_ranges_from_snapshot(
+                    snapshot, pointers, keys, dsts, srcs, sizes
+                )
+                self.objects["key"] = new
+                return result
+            return super().get_into_ranges_from_snapshot(
+                snapshot, pointers, keys, dsts, srcs, sizes
+            )
+
+    store = RepublishingStore({"key": old})
+    binding, buffers, _ = memory_binding(
+        placement, placement.parts[0].participant_id, FORMATS[1], 1, "op", fill=False
+    )
+    reader = GatherPageReader(
+        store,
+        placement,
+        binding,
+        manifest.model_domain,
+        bytearray(GatherPageReader.scratch_bytes(1)),
+        limits=KVCacheTransferLimits(max_batch_operations=2),
+    )
+    (region,) = binding.regions
+    result = reader.batch_get_into(["key"], [region.address], [region.nbytes])
+    if mode == "frozen":
+        assert store.payload_calls > 1 and result == [size]
+        assert bytes(buffers[0]) == old[len(header) :]
+    else:
+        assert result == [-1]
+
+
+def test_legacy_snapshot_keeps_whole_pages_and_stops_at_split_page():
+    placement = _placement("src", ((0, 1, 2, 3),), 1)
+    manifest, whole = page(placement, FORMATS[0])
+    _, strided = page(placement, FORMATS[1])
+
+    class LegacyStore(Store):
+        def prepare_get_into_ranges_snapshot(self, keys):
+            return dict(super().prepare_get_into_ranges_snapshot(keys))
+
+    store = LegacyStore({"a": whole, "b": whole, "c": strided})
+    binding, _, (expected,) = memory_binding(
+        placement, placement.parts[0].participant_id, FORMATS[0], 1, "op"
+    )
+    size = len(expected)
+    out = ctypes.create_string_buffer(3 * size)
+    base = ctypes.addressof(out)
+    binding = replace(
+        binding, regions=(replace(binding.regions[0], address=base, nbytes=len(out)),)
+    )
+    reader = GatherPageReader(
+        store,
+        placement,
+        binding,
+        manifest.model_domain,
+        bytearray(GatherPageReader.scratch_bytes(3)),
+        limits=KVCacheTransferLimits(max_batch_operations=2),
+    )
+    assert reader.batch_get_into(
+        ["a", "b", "c"], [base, base + size, base + 2 * size], [size] * 3
+    ) == [size, size, -1]
+    assert bytes(out) == expected * 2 + bytes(size)
+
+
 def test_gather_payload_batch_limits_count_tags_separately():
     target = _placement("target", ((0, 1), (2, 3)), 2)
     manifest, _ = page(target, FORMATS[0])
@@ -347,7 +446,9 @@ class PreparedMemoryStore:
         self.reads = 0
 
     def prepare_rs_range_snapshot(self, entries):
-        return {alias: self.objects.get(key, b"") for key, alias, _, _, _, _ in entries}
+        return FixedSnapshot(
+            {alias: self.objects.get(key, b"") for key, alias, _, _, _, _ in entries}
+        )
 
     def prepare_rs_range_template(self, destinations, sources, lengths):
         self.compiles += 1

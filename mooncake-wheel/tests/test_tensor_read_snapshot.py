@@ -88,6 +88,32 @@ class TensorReadSnapshotTest(unittest.TestCase):
                     finally:
                         self.store.unregister_buffer(destination.data_ptr())
 
+    def test_frozen_range_snapshot_fails_instead_of_refreshing_after_republish(self):
+        key = f"frozen_range_{uuid.uuid4().hex}"
+        self.assertEqual(self.store.put(key, b"old!"), 0)
+        frozen = self.store.prepare_get_into_ranges_snapshot([key])
+        renewable = self.store.prepare_get_into_ranges_snapshot([key])
+        self.assertTrue(frozen.freeze())
+        dst = torch.empty(4, dtype=torch.uint8)
+        self.assertEqual(self.store.register_buffer(dst.data_ptr(), 4), 0)
+
+        def read(snapshot):
+            return self.store.get_into_ranges_from_snapshot(
+                snapshot, [dst.data_ptr()], [[key]], [[[0]]], [[[0]]], [[[4]]]
+            )[0][0][0]
+
+        try:
+            self.assertEqual(read(frozen), 4)
+            self.assertEqual(bytes(dst.tolist()), b"old!")
+            ttl = int(os.getenv("DEFAULT_KV_LEASE_TTL", "5000")) / 1000
+            time.sleep(ttl + 0.1)
+            self.assertEqual(self.store.upsert(key, b"new!"), 0)
+            self.assertLess(read(frozen), 0)
+            self.assertEqual(read(renewable), 4)
+            self.assertEqual(bytes(dst.tolist()), b"new!")
+        finally:
+            self.store.unregister_buffer(dst.data_ptr())
+
     def test_batch_preserves_missing_key_error_and_valid_item(self):
         key = f"tensor_snapshot_{uuid.uuid4().hex}"
         original = torch.arange(8, dtype=torch.float32)

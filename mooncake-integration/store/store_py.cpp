@@ -421,6 +421,23 @@ class RangedReadSnapshotPy {
         snapshot_ = store->prepare_get_into_ranges_snapshot(keys_);
     }
 
+    // Subsequent reads use the captured replica descriptors or fail on expiry.
+    // Do not extend the read lease or substitute a newer publication.
+    bool freeze() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // The shared-memory proxy may re-query on the daemon. Only the real
+        // client's strict, leased memory descriptors support split-page reads.
+        if (!std::dynamic_pointer_cast<RealClient>(store_.lock())) return false;
+        for (const auto &[key, result] : snapshot_.query_result_cache) {
+            if (!result || result->replicas.empty()) return false;
+            for (const auto &replica : result->replicas) {
+                if (!replica.is_memory_replica()) return false;
+            }
+        }
+        frozen_ = true;
+        return true;
+    }
+
     bool belongs_to(const std::shared_ptr<PyClient> &store) const {
         const auto owner = store_.lock();
         return owner && owner.get() == store.get();
@@ -442,7 +459,7 @@ class RangedReadSnapshotPy {
                 "RangedReadSnapshot is no longer usable: the Store was "
                 "closed");
         }
-        if (snapshot_.should_refresh()) {
+        if (!frozen_ && snapshot_.should_refresh()) {
             store->refresh_get_into_ranges_snapshot(snapshot_, keys_);
         }
         return store->get_into_ranges_from_snapshot(
@@ -458,6 +475,7 @@ class RangedReadSnapshotPy {
     std::vector<std::string> keys_;
     PyClient::RangedReadSnapshot snapshot_;
     std::mutex mutex_;
+    bool frozen_ = false;
 };
 
 // Python-specific wrapper functions that handle GIL and return pybind11 types
@@ -2249,7 +2267,10 @@ PYBIND11_MODULE(_store, m) {
 
     py::class_<RangedReadSnapshotPy, std::shared_ptr<RangedReadSnapshotPy>>(
         m, "RangedReadSnapshot",
-        "Reusable metadata snapshot for repeated ranged reads");
+        "Reusable metadata snapshot for repeated ranged reads")
+        .def("freeze", &RangedReadSnapshotPy::freeze,
+             py::call_guard<py::gil_scoped_release>(),
+             "Return true after disabling refresh for leased memory replicas. Reads on expired leases fail.");
 
     // Object data type classification
     py::enum_<ObjectDataType>(m, "ObjectDataType")

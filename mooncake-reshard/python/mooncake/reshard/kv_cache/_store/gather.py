@@ -207,7 +207,10 @@ class GatherPageReader:
     The caller owns the target allocations and the exclusive, Store-registered
     scratch bytearray (see scratch_bytes for the planned batch size).
     Keep them registered and live until all calls finish.
-    Only the returned prefix of load() is usable after partial I/O.
+    Only the returned prefix of load() is usable after partial I/O. When one page
+    exceeds a backend call budget, its snapshot must support freeze() returning
+    True: all subsequent reads use that publication or fail on lease expiry.
+    A backend without this capability can still serve pages that fit in one call.
     """
 
     @staticmethod
@@ -504,10 +507,33 @@ class GatherPageReader:
                 )
             records = self._bind_destination_ranges(target, plans, offsets)
             success = [True] * len(pages)
-            for batch in self._payload_batches(records):
+            for window, split in self._payload_windows(records):
                 if cancelled is not None and cancelled():
                     return 0
-                self._read_range_batch(target, batch, pages, plans, success)
+                first, last = window[0].page_index, window[-1].page_index
+                snapshot = target.templates.bind_routes(
+                    {
+                        pages[i].key: plans[i].object_bytes
+                        for i in range(first, last + 1)
+                    }
+                )
+                if split:
+                    # Refreshable snapshots can switch publications between calls,
+                    # even when both objects have identical layout tags.
+                    freeze = getattr(snapshot, "freeze", None)
+                    if not callable(freeze) or freeze() is not True:
+                        success[first] = False
+                        break
+                for batch in self._payload_batches(window):
+                    if cancelled is not None and cancelled():
+                        return 0
+                    self._read_range_batch(
+                        target, snapshot, batch, pages, plans, success
+                    )
+                    if split and not success[first]:
+                        break
+                if not all(success[first : last + 1]):
+                    break
             if cancelled is not None and cancelled():
                 return 0
             return next((i for i, ok in enumerate(success) if not ok), len(success))
@@ -794,24 +820,52 @@ class GatherPageReader:
         _check_disjoint(spans, "Gather page destinations")
         return records
 
+    def _payload_windows(
+        self, records: list[StoreByteRange]
+    ) -> Iterator[tuple[list[StoreByteRange], bool]]:
+        """Keep each page in one call when possible; isolate pages needing a frozen snapshot."""
+        window: list[StoreByteRange] = []
+        ops = nbytes = pages = 0
+        for _, group in groupby(records, key=lambda r: r.page_index):
+            page = list(group)
+            count = len(page) + 1
+            size = sum(r.nbytes for r in page) + _TAG_BYTES
+            if window and (
+                pages == self._tag_slots
+                or ops + count > self._limits.max_batch_operations
+                or nbytes + size > self._limits.max_batch_bytes
+            ):
+                yield window, False
+                window = []
+                ops = nbytes = pages = 0
+            if (
+                count > self._limits.max_batch_operations
+                or size > self._limits.max_batch_bytes
+            ):
+                yield page, True
+            else:
+                window.extend(page)
+                ops += count
+                nbytes += size
+                pages += 1
+        if window:
+            yield window, False
+
     def _payload_batches(
         self, records: list[StoreByteRange]
     ) -> Iterator[list[tuple[StoreByteRange, int, int]]]:
-        # Destination binding emits ranges in page order. Each selected page needs
-        # exactly one tag in the same snapshot, regardless of its range count.
-        for _, group in groupby(records, key=lambda r: r.page_index // self._tag_slots):
-            ranges = list(group)
-            pages = ranges[-1].page_index - ranges[0].page_index + 1
-            limits = replace(
-                self._limits,
-                max_batch_operations=self._limits.max_batch_operations - pages,
-                max_batch_bytes=self._limits.max_batch_bytes - pages * _TAG_BYTES,
-            )
-            yield from split_store_range_batches(ranges, limits)
+        pages = records[-1].page_index - records[0].page_index + 1
+        limits = replace(
+            self._limits,
+            max_batch_operations=self._limits.max_batch_operations - pages,
+            max_batch_bytes=self._limits.max_batch_bytes - pages * _TAG_BYTES,
+        )
+        yield from split_store_range_batches(records, limits)
 
     def _read_range_batch(
         self,
         target: _Target,
+        snapshot: object,
         batch: list[tuple[StoreByteRange, int, int]],
         pages: Sequence[GatherPage],
         plans: Sequence[_PagePlan],
@@ -830,15 +884,6 @@ class GatherPageReader:
         indices = [list(by_page) for by_page in regions.values()]
         selected = list(dict.fromkeys(i for group in indices for i in group))
         keys = [[pages[i].key for i in group] for group in indices + [selected]]
-        if isinstance(target.store, _PreparedRanges):
-            snapshot = target.store.bind_routes(
-                {pages[i].key: plans[i].object_bytes for i in selected},
-                None,
-            )
-        else:
-            snapshot = target.store.prepare_get_into_ranges_snapshot(
-                list(dict.fromkeys(keys[-1]))
-            )
         sizes = [[v[2] for v in by_page.values()] for by_page in regions.values()]
         sizes.append([[_TAG_BYTES] for _ in selected])
         results = target.store.get_into_ranges_from_snapshot(
