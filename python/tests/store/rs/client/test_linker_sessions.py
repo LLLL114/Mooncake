@@ -67,13 +67,20 @@ def test_linker_session_round_trip(device):
         assert store.batch_put_from_multi_buffers(
             keys, [[sp + 8, sp]], [[8, 8]], ReplicateConfig()
         ) == [0]
+        assert store.batch_get_session_start(["flat", "page", "flat"]) == [0, 0, 0]
+        scatter = store.batch_get_into_multi_buffer_ranges
+        assert scatter(
+            ["page", "flat"], [[dp + 8], [dp + 2]], [[4], [2]], [[0], [0]]
+        ) == [4, 2]
+        assert dst[8:12].tolist() == [8, 9, 10, 11]
+        assert dst[2:4].tolist() == [1, 2]
+        assert store.batch_get_session_end(["flat"]) == 0
         assert store.batch_get_session_start(["page", "missing", "page"]) == [
             0,
             -704,
             0,
         ]
         assert store.remove("page") == 0
-        scatter = store.batch_get_into_multi_buffer_ranges
         assert scatter(keys, [[dp + 2, dp + 8]], [[3, 4]], [[10, 1]]) == [7]
         assert scatter(keys, [[dp + 12]], [[3]], [[5]]) == [3]
         expected = [255] * 16
