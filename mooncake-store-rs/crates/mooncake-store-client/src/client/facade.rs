@@ -187,6 +187,109 @@ enum AllocationLifecycleOwnerMode {
 }
 
 impl StoreClient {
+    /// Hold a generation-checked local replica for each eligible key. An
+    /// unsupported placement uses the normal uncached read path; a stale pin
+    /// is an error and must never be dereferenced or treated as a cache miss.
+    pub fn open_read_sessions(
+        self: &Arc<Self>,
+        objects: &[ObjectRef<'_>],
+    ) -> Result<Vec<Result<SessionReadValue>>> {
+        let keys = objects
+            .iter()
+            .map(|o| self.scoped_object_key_for_ref(o).map(|(_, key)| key))
+            .collect::<Result<Vec<_>>>()?;
+        let routes = self.route_ops().load_routes(&keys)?;
+        if routes.len() != keys.len() {
+            return Err(StoreError::InvalidState(
+                "session route count mismatch".into(),
+            ));
+        }
+        let host_storage = crate::memory::is_host_memory_location(&self.local_memory.location);
+        let mut sessions: Vec<_> = routes
+            .iter()
+            .zip(&keys)
+            .map(|(route, key)| {
+                let Some(route) = route.as_ref().filter(|r| r.state == RouteState::Active) else {
+                    return Some(Err(StoreError::NotFound(key.0.clone())));
+                };
+                if !host_storage {
+                    return None;
+                }
+                let replica = route
+                    .replicas
+                    .iter()
+                    .filter(|r| {
+                        r.owner == self.lease.runtime
+                            && r.tier == ReplicaTier::Dram
+                            && r.allocation_id.is_some_and(|id| id != 0)
+                    })
+                    .min_by_key(|r| r.priority)?;
+                Some(
+                    cold_tier::pin_local_hot_replica_payload(&self.allocator, &self.state, replica)
+                        .map(|payload| SessionReadValue {
+                            payload,
+                            _owner: Some(Arc::clone(self)),
+                        }),
+                )
+            })
+            .collect();
+
+        if sessions.iter().any(|slot| matches!(slot, Some(Ok(_)))) {
+            // Confirm publication with the pin held: retirement and re-creation
+            // of a segment can restart its allocator generation sequence.
+            let current = self.route_ops().load_routes(&keys)?;
+            if current.len() != keys.len() {
+                return Err(StoreError::InvalidState(
+                    "session route count mismatch".into(),
+                ));
+            }
+            for ((slot, old), new) in sessions.iter_mut().zip(&routes).zip(&current) {
+                if matches!(slot, Some(Ok(_))) && old != new {
+                    *slot = Some(Err(StoreError::Conflict(
+                        "route changed while opening read session".into(),
+                    )));
+                }
+            }
+            self.report_route_hits_best_effort(
+                routes
+                    .iter()
+                    .zip(&sessions)
+                    .filter(|(_, slot)| matches!(slot, Some(Ok(_))))
+                    .filter_map(|(route, _)| route.as_ref()),
+            );
+        }
+        let fallback: Vec<_> = objects
+            .iter()
+            .zip(&sessions)
+            .filter_map(|(object, slot)| slot.is_none().then_some(*object))
+            .collect();
+        debug!(target: "mooncake_store_client::read_session",
+            pinned = sessions.iter().filter(|slot| matches!(slot, Some(Ok(_)))).count(),
+            fallback = fallback.len(), keys = keys.len(), "opened read session batch");
+        if !fallback.is_empty() {
+            // Bulk get represents an unresolved item as an empty buffer. On an
+            // ambiguous result or whole-batch failure recover the per-key status.
+            let mut values = self.batch_get(&fallback).unwrap_or_default().into_iter();
+            for (slot, object) in sessions
+                .iter_mut()
+                .filter(|slot| slot.is_none())
+                .zip(&fallback)
+            {
+                let result = match values.next() {
+                    Some(v) if !v.is_empty() => Ok(v),
+                    _ => self
+                        .batch_get(std::slice::from_ref(object))
+                        .and_then(|v| Self::expect_exactly_one(v, "get session")),
+                };
+                *slot = Some(result.map(SessionReadValue::from));
+            }
+        }
+        Ok(sessions
+            .into_iter()
+            .map(|s| s.expect("all session slots filled"))
+            .collect())
+    }
+
     /// Write one object with its complete namespace, QoS, and replication policy.
     ///
     /// This is the single-object entry point shared by the compatibility facade

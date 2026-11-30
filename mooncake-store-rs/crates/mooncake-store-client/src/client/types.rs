@@ -44,6 +44,28 @@ pub struct ReadQueryResultCache {
     entries: HashMap<ObjectKey, Option<ObjectRoute>>,
 }
 
+/// Stable bytes for a ranged read session. A local allocation pin is released
+/// before its owning client, including when an open session is replaced.
+pub struct SessionReadValue {
+    payload: PendingOffloadPayload,
+    _owner: Option<Arc<StoreClient>>,
+}
+
+impl SessionReadValue {
+    pub fn as_slice(&self) -> &[u8] {
+        self.payload.as_slice()
+    }
+}
+
+impl From<Vec<u8>> for SessionReadValue {
+    fn from(value: Vec<u8>) -> Self {
+        Self {
+            payload: PendingOffloadPayload::from_vec(value),
+            _owner: None,
+        }
+    }
+}
+
 impl ReadQueryResultCache {
     pub fn len(&self) -> usize {
         self.entries.len()
