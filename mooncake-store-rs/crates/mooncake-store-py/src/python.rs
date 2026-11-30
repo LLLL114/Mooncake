@@ -286,7 +286,7 @@ impl PyMooncakeDistributedStore {
     fn put(
         &self,
         key: &str,
-        value: Vec<u8>,
+        #[pyo3(from_py_with = extract_put_value)] value: Vec<u8>,
         tenant: Option<&str>,
         replica_count: Option<usize>,
         preferred_segment: Option<String>,
@@ -1795,6 +1795,15 @@ fn route_to_py(py: Python<'_>, route: &ObjectRoute) -> PyResult<Py<PyAny>> {
     }
     dict.set_item("replicas", replicas)?;
     Ok(dict.into_any().unbind())
+}
+
+fn extract_put_value(value: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+    // PyO3's generic Vec<u8> extractor iterates bytes one Python integer at a time.
+    if let Ok(bytes) = value.downcast_exact::<PyBytes>() {
+        Ok(bytes.as_bytes().to_vec())
+    } else {
+        value.extract()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
