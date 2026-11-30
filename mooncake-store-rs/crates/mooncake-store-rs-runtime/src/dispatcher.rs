@@ -10,7 +10,7 @@ use mooncake_store_client::{
     record_heartbeat_health, register_debug_evict_all, stable_phase_spread_ms, GetRequest,
     HealthChannel, HealthUpdate, MooncakeCompatibilityFacade, MultiBufferGetRequest,
     MultiBufferPutRequest, ObjectRef, OperationTracker, ReadQueryResultCache, ReplicationPolicy,
-    ScratchReservation, StoreClient,
+    ScratchReservation, SessionReadValue, StoreClient,
 };
 use mooncake_store_core::{
     ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, HandoffKind, HandoffPlan,
@@ -648,6 +648,21 @@ impl StoreDispatcher {
         let hot_cache = self.hot_cache.clone();
         let scope = self.object_scope(tenant);
         self.run(move |client| execute_batch_get_values(client, hot_cache.as_ref(), scope, keys))
+    }
+
+    pub fn batch_get_session_values(
+        &self,
+        keys: Vec<String>,
+    ) -> Result<Vec<Result<SessionReadValue, StoreError>>, StoreError> {
+        let scope = self.object_scope(None);
+        let owner = Arc::clone(&self.client);
+        self.run(move |_| {
+            let objects = keys
+                .iter()
+                .map(|key| apply_scope_to_object_ref(ObjectRef::new(key), &scope))
+                .collect::<Vec<_>>();
+            owner.open_read_sessions(&objects)
+        })
     }
 
     pub fn get_into_buffer(

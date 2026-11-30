@@ -17,7 +17,7 @@ use mooncake_store_client::{
     init_tracing as init_store_tracing, metrics_http_server_addr, render_prometheus_metrics,
     start_metrics_http_server, stop_metrics_http_server, MooncakeCompatibilityFacade,
     MultiBufferPutRequest, ObjectRef, OperationTracker, PutFromRequest, PutRequest,
-    ReadQueryResultCache, ReplicationPolicy, RouteControlMode,
+    ReadQueryResultCache, ReplicationPolicy, RouteControlMode, SessionReadValue,
 };
 use mooncake_store_core::{
     ClientLifecycleState, NamespaceScope, ObjectRoute, SegmentAnnouncement, SegmentName, StoreError,
@@ -77,6 +77,37 @@ fn _gather_linker_buffers<'py>(
         }
         Ok(())
     })
+}
+
+// Keep the pinned allocation or owned fallback alive through synchronous scatter.
+#[pyclass(name = "_ReadSnapshot", frozen)]
+struct ReadSnapshot {
+    value: SessionReadValue,
+}
+
+type SessionOpenResults = Vec<(i32, Option<ReadSnapshot>)>;
+
+#[pymethods]
+impl ReadSnapshot {
+    fn __len__(&self) -> usize {
+        self.value.as_slice().len()
+    }
+}
+
+#[pyfunction]
+fn _scatter_linker_ranges(
+    snapshot: &ReadSnapshot,
+    ranges: Vec<(usize, usize, usize)>,
+) -> PyResult<()> {
+    let value = snapshot.value.as_slice();
+    for (ptr, size, offset) in ranges {
+        let src = value
+            .get(offset..)
+            .and_then(|suffix| suffix.get(..size))
+            .ok_or_else(|| PyValueError::new_err("range exceeds linker object"))?;
+        copy_linker_range(ptr as *mut u8, src.as_ptr(), size)?;
+    }
+    Ok(())
 }
 
 const BATCH_PUT_FROM_FANOUT_ENV: &str = "MC_STORE_RS_PY_BATCH_PUT_FROM_FANOUT";
@@ -406,6 +437,23 @@ impl PyMooncakeDistributedStore {
             .map_err(store_error_to_py)?,
         };
         Ok(PyBytes::new(py, &value))
+    }
+
+    fn _batch_get_session_values(&self, keys: Vec<String>) -> PyResult<SessionOpenResults> {
+        let dispatcher = self.real_dispatcher()?;
+        let values = run_without_gil(move || dispatcher.batch_get_session_values(keys))
+            .map_err(store_error_to_py)?;
+        Ok(values
+            .into_iter()
+            .map(|result| match result {
+                Ok(value) => (0, Some(ReadSnapshot { value })),
+                Err(StoreError::NotFound(_)) => (-704, None),
+                Err(error) => {
+                    tracing::warn!(%error, "opening read session failed");
+                    (-1, None)
+                }
+            })
+            .collect())
     }
 
     #[pyo3(signature = (key, *, tenant = None))]
@@ -1595,9 +1643,11 @@ fn metrics_server_address() -> Option<String> {
 
 #[pymodule]
 fn _store_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<ReadSnapshot>()?;
     module.add_function(wrap_pyfunction!(_is_host_buffer, module)?)?;
     module.add_function(wrap_pyfunction!(_wait_for_gather_sources, module)?)?;
     module.add_function(wrap_pyfunction!(_gather_linker_buffers, module)?)?;
+    module.add_function(wrap_pyfunction!(_scatter_linker_ranges, module)?)?;
     module.add_class::<PyMooncakeDistributedStore>()?;
     module.add_class::<PyMooncakeHostMemAllocator>()?;
     module.add_class::<tensor::TensorReadResult>()?;

@@ -280,6 +280,7 @@ class MooncakeDistributedStore:
         self._lock = threading.RLock()
         self._registered_buffers: dict[int, int] = {}
         self._device_buffers: dict[int, int] = {}
+        self._read_sessions: dict[str, _native._ReadSnapshot] = {}
         self._default_domain: str | None = None
         self._default_object_set: str | None = None
 
@@ -442,12 +443,14 @@ class MooncakeDistributedStore:
             if result == 0:
                 self._registered_buffers = {}
                 self._device_buffers = {}
+                self._read_sessions = {}
             return result
 
     def close(self) -> None:
         with self._lock:
             self._registered_buffers.clear()
             self._device_buffers.clear()
+            self._read_sessions.clear()
             try:
                 self._invoke("close")
             finally:
@@ -724,6 +727,62 @@ class MooncakeDistributedStore:
             ):
                 return None
         return ranges
+
+    def batch_get_session_start(self, keys):
+        """Refresh each read handle. Local generation pins last until refresh, end or close."""
+        keys = list(keys)
+        unique = list(dict.fromkeys(keys))
+        results = {}
+        with self._lock:
+            for key in unique:
+                self._read_sessions.pop(key, None)
+            if not unique:
+                return []
+            try:
+                values = self._invoke("_batch_get_session_values", unique)
+            except (KeyError, RuntimeError):
+                _logger.exception("querying linker read sessions failed")
+                return [-1] * len(keys)
+            for key, (status, value) in zip(unique, values, strict=True):
+                results[key] = status
+                if status == 0:
+                    self._read_sessions[key] = value
+            return [results[key] for key in keys]
+
+    def batch_get_into_multi_buffer_ranges(self, keys, buffers, sizes, src_offsets):
+        if not (len(keys) == len(buffers) == len(sizes) == len(src_offsets)):
+            return [_INVALID_PARAMS] * len(keys)
+        results = []
+        with self._lock:
+            for key, ptrs, lengths, offsets in zip(keys, buffers, sizes, src_offsets):
+                value = self._read_sessions.get(key)
+                ranges = self._registered_ranges(ptrs, lengths)
+                if value is None or ranges is None or len(ranges) != len(offsets):
+                    results.append(_INVALID_PARAMS)
+                    continue
+                fragments = [
+                    (ptr, size, operator.index(offset))
+                    for (ptr, size), offset in zip(ranges, offsets)
+                ]
+                if any(
+                    off < 0 or off + size > len(value) for _, size, off in fragments
+                ):
+                    results.append(_INVALID_PARAMS)
+                    continue
+                try:
+                    _native._scatter_linker_ranges(value, fragments)
+                except RuntimeError:
+                    _logger.exception("linker scatter failed for %s", key)
+                    results.append(-1)
+                else:
+                    results.append(sum(size for _, size in ranges))
+        return results
+
+    def batch_get_session_end(self, keys):
+        with self._lock:
+            for key in keys:
+                self._read_sessions.pop(key, None)
+        return 0
 
     def get_into(
         self,
