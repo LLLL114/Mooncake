@@ -1327,6 +1327,7 @@ dependencies = [
  "mooncake-store-rs-metadata",
  "mooncake-store-rs-runtime",
  "mooncake-store-rs-tensor",
+ "mooncake-store-rs-transport-sys",
  "pyo3",
  "tracing",
 ]

@@ -705,6 +705,9 @@ pub mod tent {
         register_memory: unsafe extern "C" fn(TentEngineHandle, *mut c_void, usize) -> c_int,
         unregister_memory: unsafe extern "C" fn(TentEngineHandle, *mut c_void, usize) -> c_int,
         platform_free_memory: unsafe extern "C" fn(*mut c_void, usize) -> c_int,
+        platform_copy: unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> c_int,
+        platform_is_host: unsafe extern "C" fn(*mut c_void) -> c_int,
+        wait_for_gather_sources: unsafe extern "C" fn(*const usize, usize) -> c_int,
         ascend_host_alloc: unsafe extern "C" fn(usize) -> *mut c_void,
         ascend_host_free: unsafe extern "C" fn(*mut c_void),
         acl_pointer_is_device: unsafe extern "C" fn(*mut c_void) -> c_int,
@@ -747,6 +750,9 @@ pub mod tent {
             register_memory: load_symbol(tent_shared, "tent_register_memory")?,
             unregister_memory: load_symbol(tent_shared, "tent_unregister_memory")?,
             platform_free_memory: load_symbol(shim, "mooncake_tent_platform_free_memory")?,
+            platform_copy: load_symbol(shim, "mooncake_tent_platform_copy")?,
+            platform_is_host: load_symbol(shim, "mooncake_tent_platform_is_host")?,
+            wait_for_gather_sources: load_symbol(shim, "mooncake_tent_wait_for_gather_sources")?,
             ascend_host_alloc: load_symbol(shim, "mooncake_tent_ascend_host_alloc")?,
             ascend_host_free: load_symbol(shim, "mooncake_tent_ascend_host_free")?,
             acl_pointer_is_device: load_symbol(shim, "mooncake_tent_acl_pointer_is_device")?,
@@ -855,6 +861,20 @@ pub mod tent {
         addr: *mut c_void,
     ) -> c_int {
         api().map_or(-1, |api| (api.free_memory)(engine, addr))
+    }
+
+    pub unsafe fn platform_copy(dst: *mut c_void, src: *const c_void, len: usize) -> c_int {
+        api().map_or(-1, |api| (api.platform_copy)(dst, src, len))
+    }
+
+    pub unsafe fn platform_is_host(ptr: *mut c_void) -> bool {
+        api().is_some_and(|api| (api.platform_is_host)(ptr) == 1)
+    }
+
+    pub fn wait_for_gather_sources(bases: &[usize]) -> bool {
+        api().is_some_and(|api| unsafe {
+            (api.wait_for_gather_sources)(bases.as_ptr(), bases.len()) == 0
+        })
     }
 
     /// Allocate host memory through the Ascend store allocator. With

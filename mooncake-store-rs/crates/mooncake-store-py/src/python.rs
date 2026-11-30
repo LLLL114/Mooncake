@@ -37,6 +37,48 @@ enum StoreBackend {
     Dummy(DummySession),
 }
 
+// Callers hold the registered allocation through the synchronous platform
+// copy. Device addresses must never be dereferenced as Rust byte slices.
+fn copy_linker_range(dst: *mut u8, src: *const u8, size: usize) -> PyResult<()> {
+    if size != 0
+        && unsafe {
+            mooncake_store_rs_transport_sys::tent::platform_copy(dst.cast(), src.cast(), size)
+        } != 0
+    {
+        return Err(PyRuntimeError::new_err("linker buffer copy failed"));
+    }
+    Ok(())
+}
+
+#[pyfunction]
+fn _is_host_buffer(ptr: usize) -> bool {
+    unsafe { mooncake_store_rs_transport_sys::tent::platform_is_host(ptr as *mut c_void) }
+}
+
+#[pyfunction]
+fn _wait_for_gather_sources(py: Python<'_>, bases: Vec<usize>) -> bool {
+    py.allow_threads(|| mooncake_store_rs_transport_sys::tent::wait_for_gather_sources(&bases))
+}
+
+#[pyfunction]
+fn _gather_linker_buffers<'py>(
+    py: Python<'py>,
+    buffers: Vec<(usize, usize)>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let total = buffers.iter().try_fold(0usize, |sum, &(_, size)| {
+        sum.checked_add(size)
+            .ok_or_else(|| PyValueError::new_err("linker object size overflow"))
+    })?;
+    PyBytes::new_with(py, total, |out| {
+        let mut offset = 0;
+        for (ptr, size) in buffers {
+            copy_linker_range(out[offset..].as_mut_ptr(), ptr as *const u8, size)?;
+            offset += size;
+        }
+        Ok(())
+    })
+}
+
 const BATCH_PUT_FROM_FANOUT_ENV: &str = "MC_STORE_RS_PY_BATCH_PUT_FROM_FANOUT";
 const DEFAULT_BATCH_PUT_FROM_FANOUT_WIDTH: usize = 1;
 
@@ -1553,6 +1595,9 @@ fn metrics_server_address() -> Option<String> {
 
 #[pymodule]
 fn _store_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(_is_host_buffer, module)?)?;
+    module.add_function(wrap_pyfunction!(_wait_for_gather_sources, module)?)?;
+    module.add_function(wrap_pyfunction!(_gather_linker_buffers, module)?)?;
     module.add_class::<PyMooncakeDistributedStore>()?;
     module.add_class::<PyMooncakeHostMemAllocator>()?;
     module.add_class::<tensor::TensorReadResult>()?;

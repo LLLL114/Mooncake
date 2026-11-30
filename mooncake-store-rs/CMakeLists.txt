@@ -86,6 +86,9 @@ if(TARGET ascend_allocator)
                              PRIVATE MOONCAKE_STORE_RS_TENT_ASCEND_ALLOCATOR)
 endif()
 target_link_libraries(mooncake_store_rs_tent_shim PRIVATE tent_shared)
+if(USE_CUDA)
+  target_link_libraries(mooncake_store_rs_tent_shim PRIVATE CUDA::cuda_driver)
+endif()
 set_target_properties(
   mooncake_store_rs_tent_shim
   PROPERTIES OUTPUT_NAME mooncake_tent_shim
