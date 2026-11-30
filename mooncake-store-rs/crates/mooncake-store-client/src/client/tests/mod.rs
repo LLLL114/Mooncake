@@ -11111,6 +11111,159 @@ fn qos_tier_drives_namespace_governance_and_placement() {
 }
 
 #[test]
+fn read_session_pins_old_generation_until_last_reader_drops() {
+    let client = Arc::new(
+        StoreClientBuilder::new(Arc::new(InMemoryMetadataBackend::new()), "session-owner")
+            .state(ClientLifecycleState::Active)
+            .transport(Arc::new(TestTransport::new("session-pin-segment")))
+            .local_memory(storage_config_with_bytes(128))
+            .build(test_future_expiry_ms())
+            .unwrap(),
+    );
+    let original = client.put("page", &[17; 64]).unwrap();
+    let start = || {
+        client
+            .open_read_sessions(&[ObjectRef::new("page")])
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap()
+    };
+    let first = start();
+    let second = start();
+    assert!(first._owner.is_some() && second._owner.is_some());
+    assert_eq!(&first.as_slice()[..32], &[17; 32]);
+
+    client.remove("page", true).unwrap();
+    let replacement = client.put("page", &[42; 64]).unwrap();
+    assert_ne!(
+        original.replicas[0].segment_offset,
+        replacement.replicas[0].segment_offset
+    );
+    assert_eq!(&first.as_slice()[32..], &[17; 32]);
+    assert_eq!(start().as_slice(), &[42; 64]);
+    drop(first);
+    assert_eq!(second.as_slice(), &[17; 64]);
+    drop(second);
+    let reused = client.put("reuse", &[99; 64]).unwrap();
+    assert_eq!(
+        original.replicas[0].segment_offset,
+        reused.replicas[0].segment_offset
+    );
+    assert_ne!(
+        original.replicas[0].allocation_id,
+        reused.replicas[0].allocation_id
+    );
+}
+
+#[test]
+fn read_session_rejects_stale_generation_and_copies_legacy_replica() {
+    let client = Arc::new(
+        StoreClientBuilder::new(
+            Arc::new(InMemoryMetadataBackend::new()),
+            "session-generation",
+        )
+        .state(ClientLifecycleState::Active)
+        .transport(Arc::new(TestTransport::new("session-generation-segment")))
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .unwrap(),
+    );
+    let route = client.put("page", b"original").unwrap();
+    let mut stale = route.clone();
+    stale.version = route.version.next();
+    stale.replicas[0].allocation_id = Some(route.replicas[0].allocation_id.unwrap() + 1);
+    assert!(
+        client
+            .cas_route("page", Some(route.version), Some(&stale))
+            .unwrap()
+            .applied
+    );
+    let result = client
+        .open_read_sessions(&[ObjectRef::new("page")])
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(matches!(result, Err(StoreError::Allocator(_))));
+
+    let mut legacy = stale.clone();
+    legacy.version = stale.version.next();
+    legacy.replicas[0].allocation_id = None;
+    assert!(
+        client
+            .cas_route("page", Some(stale.version), Some(&legacy))
+            .unwrap()
+            .applied
+    );
+    let snapshot = client
+        .open_read_sessions(&[ObjectRef::new("page")])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    assert!(snapshot._owner.is_none());
+    assert_eq!(snapshot.as_slice(), b"original");
+}
+
+#[test]
+fn read_session_survives_eviction_with_local_pin_or_remote_snapshot() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("session-evict-owner-segment"));
+    let peer = Arc::new(transport.peer("session-evict-peer-segment"));
+    let owner = Arc::new(
+        StoreClientBuilder::new(metadata.clone(), "session-evict-owner")
+            .state(ClientLifecycleState::Active)
+            .label("storage", "true")
+            .transport(transport)
+            .local_memory(storage_config_with_bytes(128))
+            .live_client_sync_interval(fast_live_client_sync_interval())
+            .build(test_future_expiry_ms())
+            .unwrap(),
+    );
+    let reader = Arc::new(
+        StoreClientBuilder::new(metadata, "session-evict-peer")
+            .state(ClientLifecycleState::Active)
+            .label("storage", "false")
+            .transport(peer)
+            .local_memory(rw_only_config())
+            .live_client_sync_interval(fast_live_client_sync_interval())
+            .build(test_future_expiry_ms())
+            .unwrap(),
+    );
+    owner.register_local_memory().unwrap();
+    reader.register_local_memory().unwrap();
+    wait_for_membership_convergence(&[&owner, &reader]);
+    let route = owner.put("page", &[13; 64]).unwrap();
+    owner.storage_owner.track_route(&route);
+    let keys = [ObjectRef::new("page")];
+    let local = owner
+        .open_read_sessions(&keys)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    let remote = reader
+        .open_read_sessions(&keys)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    assert!(local._owner.is_some() && remote._owner.is_none());
+    let eviction = owner
+        .storage_owner
+        .evict_all(&owner.restore_promotions)
+        .unwrap();
+    assert_eq!(eviction.evicted, 1);
+    let replacement = owner.put("replacement", &[77; 64]).unwrap();
+    assert_ne!(
+        route.replicas[0].segment_offset,
+        replacement.replicas[0].segment_offset
+    );
+    assert_eq!(local.as_slice(), &[13; 64]);
+    assert_eq!(remote.as_slice(), &[13; 64]);
+}
+
+#[test]
 fn remove_reclaims_segment_space_immediately_when_grace_zero() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let transport = Arc::new(TestTransport::new("reclaim-segment"));
