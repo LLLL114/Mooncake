@@ -309,6 +309,15 @@ fn dummy_clients_share_hot_cache_shm_hits() {
         .expect("second dummy should hit shared hot cache");
     assert_eq!(status, 0);
     assert_eq!(value, b"one");
+    let (status, value) = dummy_two
+        .get_with_cache_policy("alpha", None, true)
+        .expect("snapshot lookup should reach the backing store");
+    assert_ne!(status, 0);
+    assert!(value.is_empty());
+    assert!(matches!(
+        dispatcher.get_value_with_cache_policy("alpha".to_string(), None, true),
+        Err(StoreError::NotFound(_))
+    ));
 
     dummy_one.close();
     dummy_two.close();
@@ -1193,6 +1202,7 @@ impl pb::dummy_store_service_server::DummyStoreService for BlockingDummyStoreSer
         Ok(tonic::Response::new(pb::GetReply {
             status: 0,
             value: b"released".to_vec(),
+            bypassed_hot_cache: false,
         }))
     }
 

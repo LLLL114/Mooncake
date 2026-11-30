@@ -37,6 +37,7 @@ _CACHE_BYTES = "bytes"
 _CACHE_BYTES_LIST = "bytes_list"
 _CACHE_BOOL = "bool"
 _INVALID_PARAMS = -600
+_OBJECT_NOT_FOUND = -704
 
 # Python compatibility policy: cache data-plane failures degrade to misses or
 # failed cache operations. Non-cache control-plane methods stay strict.
@@ -743,11 +744,22 @@ class MooncakeDistributedStore:
             except (KeyError, RuntimeError):
                 _logger.exception("querying linker read sessions failed")
                 return [-1] * len(keys)
-            for key, (status, value) in zip(unique, values, strict=True):
-                results[key] = status
-                if status == 0:
-                    self._read_sessions[key] = value
-            return [results[key] for key in keys]
+            if values is not None:
+                for key, (status, value) in zip(unique, values, strict=True):
+                    results[key] = status
+                    if status == 0:
+                        self._read_sessions[key] = value
+                return [results[key] for key in keys]
+            # Dummy daemons provide fresh snapshots through the single-key RPC.
+            for key in unique:
+                try:
+                    self._read_sessions[key] = self._invoke("_get_session_value", key)
+                except KeyError:
+                    results[key] = _OBJECT_NOT_FOUND
+                except RuntimeError:
+                    _logger.exception("opening linker read session failed for %s", key)
+                    results[key] = -1
+            return [results.get(key, 0) for key in keys]
 
     def batch_get_into_multi_buffer_ranges(self, keys, buffers, sizes, src_offsets):
         if not (len(keys) == len(buffers) == len(sizes) == len(src_offsets)):

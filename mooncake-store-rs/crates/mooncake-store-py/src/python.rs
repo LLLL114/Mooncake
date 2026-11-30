@@ -420,40 +420,36 @@ impl PyMooncakeDistributedStore {
         key: &str,
         tenant: Option<&str>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let value = match self.backend_ref()? {
-            StoreBackend::Dummy(dummy) => {
-                let (status, value) =
-                    run_without_gil(move || dummy.get(key, tenant)).map_err(store_error_to_py)?;
-                if status != 0 {
-                    return Err(PyKeyError::new_err(format!(
-                        "dummy store get failed for key={key}"
-                    )));
-                }
-                value
-            }
-            StoreBackend::Real(dispatcher) => run_without_gil(move || {
-                dispatcher.get_value(key.to_string(), tenant.map(str::to_string))
-            })
-            .map_err(store_error_to_py)?,
-        };
+        let value = self.get_bytes_internal(key, tenant)?;
         Ok(PyBytes::new(py, &value))
     }
 
-    fn _batch_get_session_values(&self, keys: Vec<String>) -> PyResult<SessionOpenResults> {
-        let dispatcher = self.real_dispatcher()?;
+    fn _get_session_value(&self, key: &str) -> PyResult<ReadSnapshot> {
+        Ok(ReadSnapshot {
+            value: self.read_bytes(key, None, true)?.into(),
+        })
+    }
+
+    fn _batch_get_session_values(&self, keys: Vec<String>) -> PyResult<Option<SessionOpenResults>> {
+        let StoreBackend::Real(dispatcher) = self.backend_ref()? else {
+            // Dummy daemons only guarantee an uncached snapshot on the single-key RPC.
+            return Ok(None);
+        };
         let values = run_without_gil(move || dispatcher.batch_get_session_values(keys))
             .map_err(store_error_to_py)?;
-        Ok(values
-            .into_iter()
-            .map(|result| match result {
-                Ok(value) => (0, Some(ReadSnapshot { value })),
-                Err(StoreError::NotFound(_)) => (-704, None),
-                Err(error) => {
-                    tracing::warn!(%error, "opening read session failed");
-                    (-1, None)
-                }
-            })
-            .collect())
+        Ok(Some(
+            values
+                .into_iter()
+                .map(|result| match result {
+                    Ok(value) => (0, Some(ReadSnapshot { value })),
+                    Err(StoreError::NotFound(_)) => (-704, None),
+                    Err(error) => {
+                        tracing::warn!(%error, "opening read session failed");
+                        (-1, None)
+                    }
+                })
+                .collect(),
+        ))
     }
 
     #[pyo3(signature = (key, *, tenant = None))]
@@ -1687,10 +1683,21 @@ impl PyMooncakeDistributedStore {
     }
 
     pub(crate) fn get_bytes_internal(&self, key: &str, tenant: Option<&str>) -> PyResult<Vec<u8>> {
+        self.read_bytes(key, tenant, false)
+    }
+
+    fn read_bytes(
+        &self,
+        key: &str,
+        tenant: Option<&str>,
+        bypass_hot_cache: bool,
+    ) -> PyResult<Vec<u8>> {
         match self.backend_ref()? {
             StoreBackend::Dummy(dummy) => {
-                let (status, value) =
-                    run_without_gil(move || dummy.get(key, tenant)).map_err(store_error_to_py)?;
+                let (status, value) = run_without_gil(move || {
+                    dummy.get_with_cache_policy(key, tenant, bypass_hot_cache)
+                })
+                .map_err(store_error_to_py)?;
                 if status != 0 {
                     return Err(PyKeyError::new_err(format!(
                         "get_bytes_internal failed for key={key}"
@@ -1699,7 +1706,11 @@ impl PyMooncakeDistributedStore {
                 Ok(value)
             }
             StoreBackend::Real(dispatcher) => run_without_gil(move || {
-                dispatcher.get_value(key.to_string(), tenant.map(str::to_string))
+                dispatcher.get_value_with_cache_policy(
+                    key.to_string(),
+                    tenant.map(str::to_string),
+                    bypass_hot_cache,
+                )
             })
             .map_err(store_error_to_py),
         }

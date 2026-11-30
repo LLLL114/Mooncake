@@ -139,16 +139,33 @@ impl DummySession {
     }
 
     pub fn get(&self, key: &str, tenant: Option<&str>) -> Result<(i32, Vec<u8>)> {
-        if let Some(value) = self.try_get_hot_cache_bytes(key, tenant)? {
-            return Ok((0, value));
+        self.get_with_cache_policy(key, tenant, false)
+    }
+
+    pub fn get_with_cache_policy(
+        &self,
+        key: &str,
+        tenant: Option<&str>,
+        bypass_hot_cache: bool,
+    ) -> Result<(i32, Vec<u8>)> {
+        if !bypass_hot_cache {
+            if let Some(value) = self.try_get_hot_cache_bytes(key, tenant)? {
+                return Ok((0, value));
+            }
         }
         let request = pb::GetRequest {
             key: key.to_string(),
             tenant: tenant.unwrap_or_default().to_string(),
+            bypass_hot_cache,
         };
         let reply = self
             .rpc(|mut client| async move { client.get(request).await })?
             .into_inner();
+        if bypass_hot_cache && !reply.bypassed_hot_cache {
+            return Err(StoreError::Unsupported(
+                "dummy daemon does not support uncached read sessions".to_string(),
+            ));
+        }
         Ok((reply.status, reply.value))
     }
 
