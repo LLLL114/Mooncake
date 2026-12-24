@@ -748,15 +748,21 @@ fn execute_restore_promotion(client: &StoreClient, task: &RestorePromotionTask) 
     let write_tracker =
         OperationTracker::new("restore_promote_write").input_bytes(task.payload.len() as u64);
     let write_result = client.write_reserved_replicas(&targets, &reservations, &task.payload, None);
-    write_tracker.finish(&write_result, task.payload.len() as u64);
-    if let Err(error) = write_result {
+    super::super::ReplicaIoError::record(write_tracker, &write_result, task.payload.len() as u64);
+    if let Err(failure) = write_result {
         client.best_effort_release_reserved_allocations(
             &targets,
             &reservations,
             "restore_promote_write_failed",
         );
-        client.note_remote_write_failure(&targets, &error, "restore_promote_write_failed");
-        return Err(error);
+        if failure.remote {
+            client.note_remote_write_failure(
+                &targets,
+                &failure.error,
+                "restore_promote_write_failed",
+            );
+        }
+        return Err(failure.error);
     }
 
     let checksum = payload_checksum(&task.payload);

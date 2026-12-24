@@ -275,11 +275,11 @@ impl StoreClient {
         reservations: &[mooncake_store_core::SegmentReservation],
         value: &[u8],
         registered_source: Option<*mut c_void>,
-    ) -> Result<Vec<u64>> {
+    ) -> ReplicaIoResult<Vec<u64>> {
         if targets.len() != reservations.len() {
             return Err(StoreError::InvalidState(
                 "targets and reservations length mismatch".to_string(),
-            ));
+            ).into());
         }
         let transport = self.transport()?;
         let mut refreshed = false;
@@ -317,7 +317,7 @@ impl StoreClient {
                 self.ensure_remote_runtime_reachable(
                     &target.storage_runtime,
                     &target.segment_name.0,
-                )?;
+                ).map_err(ReplicaIoError::remote)?;
                 let (handle, info) = {
                     let mut state = self.state.lock();
                     state.open_segment_with_info(
@@ -326,7 +326,7 @@ impl StoreClient {
                             &target.segment_name,
                             target.transport_endpoint.as_deref(),
                         ),
-                    )?
+                    ).map_err(ReplicaIoError::remote)?
                 };
                 let target_offset = match Self::storage_target_offset(
                     &target.target_chunks,
@@ -344,7 +344,7 @@ impl StoreClient {
                         &target.segment_name,
                         reservation.offset_bytes,
                         value.len() as u64,
-                    )?,
+                    ).map_err(ReplicaIoError::remote)?,
                 };
                 remote_requests.push((handle, target_offset, info));
                 absolute_offsets[index] = target_offset;
@@ -402,7 +402,7 @@ impl StoreClient {
                                 error
                             );
                             let _ = transport.free_batch(batch_id);
-                            return Err(error);
+                            return Err(ReplicaIoError::remote(error));
                         }
                         let request_timeout_ms = request_deadline
                             .instant()
@@ -416,7 +416,7 @@ impl StoreClient {
                         );
                         let free_result = transport.free_batch(batch_id);
                         if let Err(error) = wait_result {
-                            let store_error = StoreError::from(error.clone());
+                            let failure = ReplicaIoError::from(error);
                             eprintln!(
                                 "[mooncake-store] remote put wait failed runtime={} batch_id={} transfers={} bytes={} stall_timeout_ms={} request_timeout_ms={} mark_suspect={} targets={} error={}",
                                 self.lease.runtime,
@@ -425,17 +425,17 @@ impl StoreClient {
                                 chunk.len() * value.len(),
                                 self.transfer_stall_timeout.as_millis(),
                                 request_timeout_ms,
-                                error.marks_runtime_suspect(),
+                                failure.remote,
                                 Self::describe_write_targets(targets),
-                                store_error
+                                failure.error
                             );
-                            return Err(store_error);
+                            return Err(failure);
                         }
                         free_result?;
                     }
                     Ok(())
                 })();
-                tracker.finish(&result, 0);
+                ReplicaIoError::record(tracker, &result, 0);
                 registry::record_transport_operation(
                     "write",
                     "storage",
@@ -458,13 +458,13 @@ impl StoreClient {
                     }
                     return Ok(absolute_offsets);
                 }
-                Err(error) if !refreshed && remote_segment_cache_stale(&error) => {
+                Err(failure) if failure.remote && !refreshed && remote_segment_cache_stale(&failure.error) => {
                     self.invalidate_remote_write_segments(targets);
                     refreshed = true;
                     debug!(
                         runtime = %self.lease.runtime,
                         replicas = targets.len(),
-                        error = %error,
+                        error = %failure.error,
                         "retrying remote write after refreshing cached remote segment handle"
                     );
                 }
@@ -1311,7 +1311,7 @@ impl StoreClient {
                                         "tenant={} key={} batch write has no host value or registered source",
                                         entry.tenant,
                                         entry.object_id.logical_key
-                                    )));
+                                    )).into());
                                 };
                                 if route_checksum.is_none() {
                                     route_checksum = Some(payload_checksum(value));
@@ -1338,7 +1338,7 @@ impl StoreClient {
                                     self.ensure_remote_runtime_reachable(
                                         &target.storage_runtime,
                                         &target.segment_name.0,
-                                    )?;
+                                    ).map_err(ReplicaIoError::remote)?;
                                 }
                                 let (handle, info) = {
                                     let mut state = self.state.lock();
@@ -1348,14 +1348,14 @@ impl StoreClient {
                                             &target.segment_name,
                                             target.transport_endpoint.as_deref(),
                                         ),
-                                    )?
+                                    ).map_err(ReplicaIoError::remote)?
                                 };
                                 let target_offset = Self::storage_target_offset(
                                     &target.target_chunks,
                                     &target.segment_name,
                                     reservation.offset_bytes,
                                     entry.value_len as u64,
-                                )?;
+                                ).map_err(ReplicaIoError::remote)?;
                                 remote_requests.push(RemoteBatchTarget {
                                     owner: target.storage_runtime.clone(),
                                     segment_name: target.segment_name.clone(),
@@ -1575,7 +1575,7 @@ impl StoreClient {
                             error
                         );
                         let _ = transport.free_batch(batch_id);
-                        return Err(error);
+                        return Err(ReplicaIoError::remote(error));
                     }
                     let request_timeout_ms = request_deadline
                         .instant()
@@ -1589,7 +1589,7 @@ impl StoreClient {
                     );
                     let free_result = transport.free_batch(batch_id);
                     if let Err(error) = wait_result {
-                        let store_error = StoreError::from(error.clone());
+                        let failure = ReplicaIoError::from(error);
                         eprintln!(
                             "[mooncake-store] remote batch put wait failed runtime={} batch_id={} tenant={} items={} transfers={} bytes={} stall_timeout_ms={} request_timeout_ms={} mark_suspect={} targets={} error={}",
                             self.lease.runtime,
@@ -1600,11 +1600,11 @@ impl StoreClient {
                             remote_bytes,
                             self.transfer_stall_timeout.as_millis(),
                             request_timeout_ms,
-                            error.marks_runtime_suspect(),
+                            failure.remote,
                             target_summary,
-                            store_error
+                            failure.error
                         );
-                        return Err(store_error);
+                        return Err(failure);
                     }
                     free_result?;
                     registry::record_transport_bytes("write", "storage", remote_bytes);
@@ -1616,7 +1616,7 @@ impl StoreClient {
                 })();
                 match attempt_result {
                     Ok(routes) => break Ok(routes),
-                    Err(error) if !refreshed && remote_segment_cache_stale(&error) => {
+                    Err(failure) if failure.remote && !refreshed && remote_segment_cache_stale(&failure.error) => {
                         for entry in &prepared {
                             self.invalidate_remote_write_segments(&entry.targets);
                         }
@@ -1624,7 +1624,7 @@ impl StoreClient {
                         debug!(
                             runtime = %self.lease.runtime,
                             items = prepared.len(),
-                            error = %error,
+                            error = %failure.error,
                             "retrying batch put after refreshing cached remote segment handles"
                         );
                     }
@@ -1632,7 +1632,7 @@ impl StoreClient {
                 }
                 }
             };
-            write_tracker.finish(&write_result, 0);
+            ReplicaIoError::record(write_tracker, &write_result, 0);
             if has_remote_targets {
                 registry::record_transport_operation(
                     "write",
@@ -1642,25 +1642,23 @@ impl StoreClient {
             }
             match write_result {
                 Ok(routes) => break (routes, prepared),
-                Err(error) => {
+                Err(failure) => {
+                    release_prepared(&prepared, "batch_put_remote_write_failed");
+                    let error = failure.error;
+                    if !failure.remote {
+                        return Err(error);
+                    }
                     let failed_targets = prepared
                         .iter()
                         .flat_map(|entry| entry.targets.iter().cloned())
                         .collect::<Vec<_>>();
-                    release_prepared(&prepared, "batch_put_remote_write_failed");
                     self.note_remote_write_failure(
                         &failed_targets,
                         &error,
                         "remote_batch_write_failed",
                     );
                     if write_attempt < max_write_attempts
-                        && resolved_policy.required_preferred_segments.is_empty()
-                        && matches!(
-                            error,
-                            StoreError::Transport(_)
-                                | StoreError::NotFound(_)
-                                | StoreError::InvalidState(_)
-                        )
+                        && self.should_retry_put_after_write_failure(&error, &resolved_policy)
                     {
                         debug!(
                             runtime = %self.lease.runtime,

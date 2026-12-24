@@ -1,3 +1,61 @@
+// Unregistered host buffers can use the payload path. Replaying a failed
+// local batch operation through that path would only repeat the same error.
+enum DirectReadError {
+    Fallback(StoreError),
+    Terminal(StoreError),
+}
+
+impl From<StoreError> for DirectReadError {
+    fn from(error: StoreError) -> Self {
+        Self::Fallback(error)
+    }
+}
+
+impl DirectReadError {
+    fn from_io(failure: ReplicaIoError) -> Self {
+        if failure.remote {
+            Self::Fallback(failure.error)
+        } else {
+            Self::Terminal(failure.error)
+        }
+    }
+}
+
+// StoreError::Transport also describes local buffer and batch management.
+// Only failures attributed to a replica can trigger failover or quarantine.
+type ReplicaIoResult<T> = std::result::Result<T, ReplicaIoError>;
+
+#[derive(Debug)]
+struct ReplicaIoError {
+    error: StoreError,
+    remote: bool,
+}
+
+impl From<StoreError> for ReplicaIoError {
+    fn from(error: StoreError) -> Self {
+        Self { error, remote: false }
+    }
+}
+
+impl From<crate::transport::BatchWaitError> for ReplicaIoError {
+    fn from(error: crate::transport::BatchWaitError) -> Self {
+        Self {
+            remote: error.marks_runtime_suspect(),
+            error: error.into(),
+        }
+    }
+}
+
+impl ReplicaIoError {
+    fn remote(error: StoreError) -> Self {
+        Self { error, remote: true }
+    }
+
+    fn record<T>(tracker: OperationTracker, result: &ReplicaIoResult<T>, bytes: u64) {
+        tracker.finish(&result.as_ref().map_err(|failure| failure.error.clone()), bytes);
+    }
+}
+
 // Reuse one refresh result, including failure, within a single read operation.
 type ReadableRuntimeRefresh = std::cell::OnceCell<Result<BTreeSet<ClientRuntimeId>>>;
 
@@ -540,10 +598,10 @@ impl StoreClient {
                 .input_bytes(value.len() as u64);
             let write_result =
                 self.write_reserved_replicas(&targets, &reservations, value, registered_source);
-            write_tracker.finish(&write_result, value.len() as u64);
+            ReplicaIoError::record(write_tracker, &write_result, value.len() as u64);
             let offsets = match write_result {
                 Ok(offsets) => offsets,
-                Err(error) => {
+                Err(failure) => {
                     self.best_effort_release_reserved_allocations(
                         &targets,
                         &reservations,
@@ -553,6 +611,10 @@ impl StoreClient {
                         quota_reservation.as_ref(),
                         "replica_write_failed",
                     );
+                    let error = failure.error;
+                    if !failure.remote {
+                        return Err(error);
+                    }
                     self.note_remote_write_failure(&targets, &error, "remote_write_failed");
                     if attempt < max_write_attempts
                         && self.should_retry_put_after_write_failure(&error, &policy)
@@ -1047,7 +1109,7 @@ impl StoreClient {
                     &mut payload,
                     length,
                     deadline,
-                )?;
+                ).map_err(|failure| failure.error)?;
             }
             validate_replica_checksum(source, &payload[..length])?;
             return Ok(payload);
@@ -1195,14 +1257,16 @@ impl StoreClient {
             self.reserve_explicit_migration_targets(&object_ref, payload.len(), plan)?;
         let offsets = match self.write_reserved_replicas(&targets, &reservations, &payload, None) {
             Ok(offsets) => offsets,
-            Err(error) => {
+            Err(failure) => {
                 self.best_effort_release_reserved_allocations(
                     &targets,
                     &reservations,
                     "explicit_migration_write_failed",
                 );
-                self.note_remote_write_failure(&targets, &error, "explicit_migration_write_failed");
-                return Err(error);
+                if failure.remote {
+                    self.note_remote_write_failure(&targets, &failure.error, "explicit_migration_write_failed");
+                }
+                return Err(failure.error);
             }
         };
 
@@ -2867,10 +2931,10 @@ impl StoreClient {
     /// Returns `Err` when its preconditions are not met (unresolved routes,
     /// unregistered destination buffers, cold backing, non-exact capacities);
     /// the caller then falls back to the payload-based implementation.
-    pub(crate) fn batch_get_into_multi_buffers_direct(
+    fn batch_get_into_multi_buffers_direct(
         &self,
         requests: &mut [MultiBufferGetRequest<'_>],
-    ) -> Result<Vec<usize>> {
+    ) -> std::result::Result<Vec<usize>, DirectReadError> {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
@@ -2912,14 +2976,14 @@ impl StoreClient {
                 .enumerate()
                 .any(|(index, resolved_index)| *resolved_index != index)
         {
-            return Err(StoreError::NotFound(
+            return Err(DirectReadError::Fallback(StoreError::NotFound(
                 "multi-buffer direct read requires every key to resolve".to_string(),
-            ));
+            )));
         }
         if resolved.iter().any(cold_tier::resolved_uses_cold_backing) {
-            return Err(StoreError::Unsupported(
+            return Err(DirectReadError::Fallback(StoreError::Unsupported(
                 "multi-buffer direct read does not support cold backing".to_string(),
-            ));
+            )));
         }
         for (request, entry) in requests.iter().zip(resolved.iter()) {
             let total = request
@@ -2928,10 +2992,10 @@ impl StoreClient {
                 .map(|buffer| buffer.len())
                 .sum::<usize>();
             if total as u64 != entry.replica.length {
-                return Err(StoreError::Allocator(format!(
+                return Err(DirectReadError::Fallback(StoreError::Allocator(format!(
                     "multi-buffer direct read requires exact capacity for key {}: have={} need={}",
                     request.key, total, entry.replica.length
-                )));
+                ))));
             }
         }
         {
@@ -2942,11 +3006,11 @@ impl StoreClient {
                         continue;
                     }
                     if !state.buffer_is_registered(buffer.as_ptr() as *mut c_void, buffer.len()) {
-                        return Err(StoreError::InvalidState(format!(
+                        return Err(DirectReadError::Fallback(StoreError::InvalidState(format!(
                             "buffer at {:p} (size={}) is not registered for direct multi-buffer read",
                             buffer.as_ptr(),
                             buffer.len()
-                        )));
+                        ))));
                     }
                 }
             }
@@ -3065,7 +3129,7 @@ impl StoreClient {
                         run.length as u64,
                         &info,
                         max_registration_bytes,
-                    )?);
+                    ).map_err(DirectReadError::from_io)?);
                 }
             } else {
                 let open_segment_name =
@@ -3093,7 +3157,7 @@ impl StoreClient {
                         run.length as u64,
                         &info,
                         max_registration_bytes,
-                    )?);
+                    ).map_err(DirectReadError::from_io)?);
                 }
             }
         }
@@ -3108,7 +3172,7 @@ impl StoreClient {
                     staging.as_ptr().cast::<c_void>(),
                     staging.len(),
                 )
-                .map_err(StoreError::Transport)?;
+                .map_err(|error| DirectReadError::Terminal(StoreError::Transport(error)))?;
             } else {
                 execute_copy_instructions(instructions, *destination);
             }
@@ -3135,26 +3199,26 @@ impl StoreClient {
                 TransferPacingMode::ThroughputOptimized,
             );
             let mut batches: Vec<u64> = Vec::with_capacity(requests_by_target.len());
-            let mut submit_error: Option<StoreError> = None;
+            let mut submit_error = None;
             let submit_started = std::time::Instant::now();
             for requests in requests_by_target.values() {
                 let batch_id = match transport.allocate_batch(requests.len()) {
                     Ok(batch_id) => batch_id,
                     Err(error) => {
-                        submit_error = Some(error);
+                        submit_error = Some(DirectReadError::Terminal(error));
                         break;
                     }
                 };
                 if let Err(error) = transport.submit_with_hints(batch_id, requests, &hints) {
                     let _ = transport.free_batch(batch_id);
-                    submit_error = Some(error);
+                    submit_error = Some(DirectReadError::Fallback(error));
                     break;
                 }
                 batches.push(batch_id);
             }
             let submit_elapsed = submit_started.elapsed();
             let wait_started = std::time::Instant::now();
-            let mut wait_error: Option<StoreError> = submit_error;
+            let mut wait_error = submit_error;
             for batch_id in &batches {
                 let wait_result = wait_for_batch_completion_detailed(
                     transport,
@@ -3165,9 +3229,9 @@ impl StoreClient {
                 let free_result = transport.free_batch(*batch_id);
                 if wait_error.is_none() {
                     if let Err(error) = wait_result {
-                        wait_error = Some(StoreError::from(error.clone()));
+                        wait_error = Some(DirectReadError::from_io(error.into()));
                     } else if let Err(error) = free_result {
-                        wait_error = Some(error);
+                        wait_error = Some(DirectReadError::Terminal(error));
                     }
                 }
             }
@@ -4362,20 +4426,22 @@ impl StoreClient {
                 }
                 if direct_end > cursor {
                     let direct_chunk = &fairness_slice[cursor..direct_end];
-                    match self.execute_remote_batch_get_direct_chunk(
+                    match self.execute_remote_batch_get_chunk(
                         transport,
                         resolved,
-                        buffer_ptrs,
+                        buffers,
                         direct_chunk,
+                        None,
                         request_deadline,
                     ) {
                         Ok(()) => {}
-                        Err(batch_err) => {
+                        Err(failure) if !failure.remote => return Err(failure.error),
+                        Err(failure) => {
                             debug!(
                                 runtime = %self.lease.runtime,
                                 chunk_size = direct_chunk.len(),
                                 label,
-                                error = %batch_err,
+                                error = %failure.error,
                                 "rdma direct chunk failed, falling back per-key"
                             );
                             for index in direct_chunk {
@@ -4424,16 +4490,17 @@ impl StoreClient {
                             resolved,
                             buffers,
                             &planning_window[..next],
-                            &scratch,
+                            Some(&scratch),
                             request_deadline,
                         ) {
                             Ok(()) => {}
-                            Err(batch_err) => {
+                            Err(failure) if !failure.remote => return Err(failure.error),
+                            Err(failure) => {
                                 debug!(
                                     runtime = %self.lease.runtime,
                                     chunk_size = next,
                                     label,
-                                    error = %batch_err,
+                                    error = %failure.error,
                                     "rdma batch chunk failed, falling back per-key"
                                 );
                                 for index in &planning_window[..next] {
@@ -4786,13 +4853,6 @@ impl StoreClient {
         );
     }
 
-    fn remote_read_failure_marks_runtime_suspect(error: &StoreError) -> bool {
-        matches!(
-            error,
-            StoreError::Transport(_) | StoreError::NotFound(_) | StoreError::InvalidState(_)
-        )
-    }
-
     fn plan_remote_get_chunk(
         &self,
         remote_indices: &[usize],
@@ -5107,7 +5167,7 @@ impl StoreClient {
         length: u64,
         target_info: &SegmentInfo,
         max_registration_bytes: Option<usize>,
-    ) -> Result<Vec<TransferRequest>> {
+    ) -> ReplicaIoResult<Vec<TransferRequest>> {
         let total_len = usize::try_from(length).map_err(|_| {
             StoreError::Transport(format!("transfer length {length} does not fit in usize"))
         })?;
@@ -5129,21 +5189,21 @@ impl StoreClient {
                 };
                 current_target >= buffer.base && current_target < buffer_end
             }) else {
-                return Err(StoreError::Transport(format!(
+                return Err(ReplicaIoError::remote(StoreError::Transport(format!(
                     "target offset {} is outside remote segment buffers",
                     current_target
-                )));
+                ))));
             };
             let buffer_end = target_buffer
                 .base
                 .checked_add(target_buffer.length)
                 .ok_or_else(|| {
-                    StoreError::Transport("target segment buffer end overflow".to_string())
+                    ReplicaIoError::remote(StoreError::Transport("target segment buffer end overflow".to_string()))
                 })?;
             let available = usize::try_from(buffer_end - current_target).map_err(|_| {
-                StoreError::Transport(
+                ReplicaIoError::remote(StoreError::Transport(
                     "target segment buffer span does not fit in usize".to_string(),
-                )
+                ))
             })?;
             let target_chunk_len = available.min(total_len - transferred);
             let chunk_base = local_base.checked_add(transferred).ok_or_else(|| {
@@ -5160,7 +5220,7 @@ impl StoreClient {
                 let chunk_target_offset = current_target
                     .checked_add(chunk_transferred)
                     .ok_or_else(|| {
-                        StoreError::Transport("target transfer offset overflow".to_string())
+                        ReplicaIoError::remote(StoreError::Transport("target transfer offset overflow".to_string()))
                     })?;
                 requests.push(TransferRequest {
                     opcode,
@@ -5181,7 +5241,7 @@ impl StoreClient {
                 .checked_add(u64::try_from(target_chunk_len).map_err(|_| {
                     StoreError::Transport("target chunk length does not fit in u64".to_string())
                 })?)
-                .ok_or_else(|| StoreError::Transport("target offset overflow".to_string()))?;
+                .ok_or_else(|| ReplicaIoError::remote(StoreError::Transport("target offset overflow".to_string())))?;
         }
 
         Ok(requests)
@@ -5227,33 +5287,57 @@ impl StoreClient {
         self.ensure_remote_replica_reachable(replica)
     }
 
+    fn submit_remote_reads(
+        &self,
+        transport: &dyn StoreTransport,
+        requests: &[TransferRequest],
+        hints: &TransferBatchHints,
+        request_deadline: RequestDeadline,
+    ) -> ReplicaIoResult<()> {
+        let batch_id = transport.allocate_batch(requests.len())?;
+        if let Err(error) = transport.submit_with_hints(batch_id, requests, hints) {
+            let _ = transport.free_batch(batch_id);
+            return Err(ReplicaIoError::remote(error));
+        }
+        let wait = wait_for_batch_completion_detailed(
+            transport,
+            batch_id,
+            self.transfer_stall_timeout,
+            request_deadline.instant(),
+        );
+        let free = transport.free_batch(batch_id);
+        wait?;
+        free?;
+        Ok(())
+    }
+
     fn execute_remote_batch_get_chunk(
         &self,
         transport: &dyn StoreTransport,
         resolved: &[ResolvedObject],
         buffers: &mut [&mut [u8]],
         remote_indices: &[usize],
-        scratch: &[RegionAllocation],
+        scratch: Option<&[RegionAllocation]>,
         request_deadline: RequestDeadline,
-    ) -> Result<()> {
+    ) -> ReplicaIoResult<()> {
         let bytes_out = remote_indices
             .iter()
             .map(|index| resolved[*index].replica.length)
             .sum::<u64>();
-        let tracker = OperationTracker::new("get_remote_batch_chunk")
+        let (operation, context) = if scratch.is_some() {
+            ("get_remote_batch_chunk", "remote_batch_get_failed")
+        } else {
+            ("get_remote_batch_direct", "remote_batch_get_direct_failed")
+        };
+        let tracker = OperationTracker::new(operation)
             .attribute_u64("mooncake.item_count", remote_indices.len() as u64)
             .attribute_u64("mooncake.remote_target_count", remote_indices.len() as u64);
-        let raw_result = (|| -> std::result::Result<(), (StoreError, bool)> {
+        let result = (|| -> ReplicaIoResult<()> {
             let target_chunks = remote_indices
                 .iter()
                 .map(|index| {
                     self.replica_target_chunks(&resolved[*index].replica)
-                        .map_err(|error| {
-                            (
-                                error.clone(),
-                                Self::remote_read_failure_marks_runtime_suspect(&error),
-                            )
-                        })
+                        .map_err(ReplicaIoError::remote)
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             let requests = {
@@ -5262,22 +5346,12 @@ impl StoreClient {
                     let entry = &resolved[*index];
                     let open_segment_name = self
                         .replica_transport_open_segment_name(&entry.replica)
-                        .map_err(|error| {
-                            (
-                                error.clone(),
-                                Self::remote_read_failure_marks_runtime_suspect(&error),
-                            )
-                        })?;
+                        .map_err(ReplicaIoError::remote)?;
                     let (segment, info) = {
                         let mut state = self.state.lock();
                         let (segment, mut info) = state
                             .open_segment_with_info(transport, &open_segment_name)
-                            .map_err(|error| {
-                                (
-                                    error.clone(),
-                                    Self::remote_read_failure_marks_runtime_suspect(&error),
-                                )
-                            })?;
+                            .map_err(ReplicaIoError::remote)?;
                         state.augment_segment_info_from_target_metadata(
                             &mut info,
                             &entry.replica.owner,
@@ -5290,38 +5364,24 @@ impl StoreClient {
                         &target_chunks[position],
                         &entry.replica,
                     )
-                    .map_err(|error| {
-                        (
-                            error.clone(),
-                            Self::remote_read_failure_marks_runtime_suspect(&error),
-                        )
-                    })?;
+                    .map_err(ReplicaIoError::remote)?;
                     batch.extend(
                         Self::target_buffer_transfer_requests(
                             Opcode::Read,
                             segment,
                             target_offset,
-                            scratch[position].addr,
+                            match scratch {
+                                Some(regions) => regions[position].addr,
+                                None => buffers[*index].as_mut_ptr().cast(),
+                            },
                             entry.replica.length,
                             &info,
                             transport.max_registration_bytes(),
-                        )
-                        .map_err(|error| {
-                            (
-                                error.clone(),
-                                Self::remote_read_failure_marks_runtime_suspect(&error),
-                            )
-                        })?,
+                        )?,
                     );
                 }
                 batch
             };
-            let batch_id = transport.allocate_batch(requests.len()).map_err(|error| {
-                (
-                    error.clone(),
-                    Self::remote_read_failure_marks_runtime_suspect(&error),
-                )
-            })?;
             let mode = if remote_indices.len() == 1 {
                 TransferPacingMode::LatencySensitive
             } else {
@@ -5329,233 +5389,34 @@ impl StoreClient {
             };
             let hints =
                 self.remote_batch_hints(&resolved[remote_indices[0]].tenant, bytes_out, mode);
-            let submit_result = transport.submit_with_hints(batch_id, &requests, &hints);
-            if let Err(error) = submit_result {
-                let _ = transport.free_batch(batch_id);
-                return Err((
-                    error.clone(),
-                    Self::remote_read_failure_marks_runtime_suspect(&error),
-                ));
-            }
-            let wait_result = wait_for_batch_completion_detailed(
-                transport,
-                batch_id,
-                self.transfer_stall_timeout,
-                request_deadline.instant(),
-            )
-            .map_err(|error| {
-                (
-                    StoreError::from(error.clone()),
-                    error.marks_runtime_suspect(),
-                )
-            });
-            let free_result = transport.free_batch(batch_id);
-            wait_result?;
-            free_result.map_err(|error| {
-                (
-                    error.clone(),
-                    Self::remote_read_failure_marks_runtime_suspect(&error),
-                )
-            })?;
-
-            for (position, index) in remote_indices.iter().enumerate() {
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        scratch[position].addr.cast::<u8>(),
-                        buffers[*index].as_mut_ptr(),
-                        resolved[*index].replica.length as usize,
-                    );
+            self.submit_remote_reads(transport, &requests, &hints, request_deadline)?;
+            if let Some(regions) = scratch {
+                for (position, index) in remote_indices.iter().enumerate() {
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            regions[position].addr.cast::<u8>(),
+                            buffers[*index].as_mut_ptr(),
+                            resolved[*index].replica.length as usize,
+                        );
+                    }
                 }
             }
             Ok(())
         })();
-        let result = match raw_result {
-            Ok(()) => Ok(()),
-            Err((error, mark_runtime_suspect)) => {
-                let failed = remote_indices
-                    .iter()
-                    .map(|index| &resolved[*index])
-                    .collect::<Vec<_>>();
-                self.note_remote_read_failure(
-                    &failed,
-                    &error,
-                    "remote_batch_get_failed",
-                    mark_runtime_suspect,
-                );
-                Err(error)
+        if let Err(failure) = &result {
+            if failure.remote {
+                let failed = remote_indices.iter().map(|i| &resolved[*i]).collect::<Vec<_>>();
+                self.note_remote_read_failure(&failed, &failure.error, context, true);
             }
-        };
+        }
         debug!(
             runtime = %self.lease.runtime,
             items = remote_indices.len(),
             bytes_out,
+            operation,
             "executed remote batch get chunk"
         );
-        tracker.finish(&result, bytes_out);
-        registry::record_transport_operation(
-            "read",
-            "storage",
-            if result.is_ok() { "ok" } else { "error" },
-        );
-        if result.is_ok() {
-            registry::record_transport_bytes("read", "storage", bytes_out);
-        }
-        result
-    }
-
-    fn execute_remote_batch_get_direct_chunk(
-        &self,
-        transport: &dyn StoreTransport,
-        resolved: &[ResolvedObject],
-        buffer_ptrs: &[*mut c_void],
-        remote_indices: &[usize],
-        request_deadline: RequestDeadline,
-    ) -> Result<()> {
-        let bytes_out = remote_indices
-            .iter()
-            .map(|index| resolved[*index].replica.length)
-            .sum::<u64>();
-        let tracker = OperationTracker::new("get_remote_batch_direct")
-            .attribute_u64("mooncake.item_count", remote_indices.len() as u64)
-            .attribute_u64("mooncake.remote_target_count", remote_indices.len() as u64);
-        let raw_result = (|| -> std::result::Result<(), (StoreError, bool)> {
-            let target_chunks = remote_indices
-                .iter()
-                .map(|index| {
-                    self.replica_target_chunks(&resolved[*index].replica)
-                        .map_err(|error| {
-                            (
-                                error.clone(),
-                                Self::remote_read_failure_marks_runtime_suspect(&error),
-                            )
-                        })
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let requests = {
-                let mut batch = Vec::with_capacity(remote_indices.len());
-                for (position, index) in remote_indices.iter().enumerate() {
-                    let entry = &resolved[*index];
-                    let open_segment_name = self
-                        .replica_transport_open_segment_name(&entry.replica)
-                        .map_err(|error| {
-                            (
-                                error.clone(),
-                                Self::remote_read_failure_marks_runtime_suspect(&error),
-                            )
-                        })?;
-                    let (segment, info) = {
-                        let mut state = self.state.lock();
-                        let (segment, mut info) = state
-                            .open_segment_with_info(transport, &open_segment_name)
-                            .map_err(|error| {
-                                (
-                                    error.clone(),
-                                    Self::remote_read_failure_marks_runtime_suspect(&error),
-                                )
-                            })?;
-                        state.augment_segment_info_from_target_metadata(
-                            &mut info,
-                            &entry.replica.owner,
-                            &entry.replica.segment_name,
-                        );
-                        (segment, info)
-                    };
-                    let target_offset = Self::replica_storage_target_offset(
-                        &info,
-                        &target_chunks[position],
-                        &entry.replica,
-                    )
-                    .map_err(|error| {
-                        (
-                            error.clone(),
-                            Self::remote_read_failure_marks_runtime_suspect(&error),
-                        )
-                    })?;
-                    batch.extend(
-                        Self::target_buffer_transfer_requests(
-                            Opcode::Read,
-                            segment,
-                            target_offset,
-                            buffer_ptrs[*index],
-                            entry.replica.length,
-                            &info,
-                            transport.max_registration_bytes(),
-                        )
-                        .map_err(|error| {
-                            (
-                                error.clone(),
-                                Self::remote_read_failure_marks_runtime_suspect(&error),
-                            )
-                        })?,
-                    );
-                }
-                batch
-            };
-            let batch_id = transport.allocate_batch(requests.len()).map_err(|error| {
-                (
-                    error.clone(),
-                    Self::remote_read_failure_marks_runtime_suspect(&error),
-                )
-            })?;
-            let mode = if remote_indices.len() == 1 {
-                TransferPacingMode::LatencySensitive
-            } else {
-                TransferPacingMode::ThroughputOptimized
-            };
-            let hints =
-                self.remote_batch_hints(&resolved[remote_indices[0]].tenant, bytes_out, mode);
-            let submit_result = transport.submit_with_hints(batch_id, &requests, &hints);
-            if let Err(error) = submit_result {
-                let _ = transport.free_batch(batch_id);
-                return Err((
-                    error.clone(),
-                    Self::remote_read_failure_marks_runtime_suspect(&error),
-                ));
-            }
-            let wait_result = wait_for_batch_completion_detailed(
-                transport,
-                batch_id,
-                self.transfer_stall_timeout,
-                request_deadline.instant(),
-            )
-            .map_err(|error| {
-                (
-                    StoreError::from(error.clone()),
-                    error.marks_runtime_suspect(),
-                )
-            });
-            let free_result = transport.free_batch(batch_id);
-            wait_result?;
-            free_result.map_err(|error| {
-                (
-                    error.clone(),
-                    Self::remote_read_failure_marks_runtime_suspect(&error),
-                )
-            })
-        })();
-        let result = match raw_result {
-            Ok(()) => Ok(()),
-            Err((error, mark_runtime_suspect)) => {
-                let failed = remote_indices
-                    .iter()
-                    .map(|index| &resolved[*index])
-                    .collect::<Vec<_>>();
-                self.note_remote_read_failure(
-                    &failed,
-                    &error,
-                    "remote_batch_get_direct_failed",
-                    mark_runtime_suspect,
-                );
-                Err(error)
-            }
-        };
-        debug!(
-            runtime = %self.lease.runtime,
-            items = remote_indices.len(),
-            bytes_out,
-            "executed direct remote batch get chunk into registered buffers"
-        );
-        tracker.finish(&result, bytes_out);
+        ReplicaIoError::record(tracker, &result, bytes_out);
         registry::record_transport_operation(
             "read",
             "storage",
@@ -5574,55 +5435,25 @@ impl StoreClient {
         buffer: &mut [u8],
         length: usize,
         request_deadline: RequestDeadline,
-    ) -> Result<()> {
+    ) -> ReplicaIoResult<()> {
         let tracker = OperationTracker::new("get_remote_direct")
             .attribute_str("mooncake.tenant", &resolved.tenant)
             .attribute_u64("mooncake.item_count", 1)
             .attribute_u64("mooncake.remote_target_count", 1);
-        let raw_result = (|| -> std::result::Result<(), (StoreError, bool)> {
+        let result = (|| -> ReplicaIoResult<()> {
             let buffer_ptr = buffer.as_mut_ptr().cast::<c_void>();
             let buffer_len = buffer.len();
-            let mut registered_here = false;
-            {
-                let mut state = self.state.lock();
-                if !state.buffer_is_registered(buffer_ptr, length) {
-                    state
-                        .register_external_buffer(transport, buffer_ptr, buffer_len)
-                        .map_err(|error| {
-                            (
-                                error.clone(),
-                                Self::remote_read_failure_marks_runtime_suspect(&error),
-                            )
-                        })?;
-                    registered_here = true;
-                }
-            }
             let requests = {
                 let target_chunks =
                     self.replica_target_chunks(&resolved.replica)
-                        .map_err(|error| {
-                            (
-                                error.clone(),
-                                Self::remote_read_failure_marks_runtime_suspect(&error),
-                            )
-                        })?;
+                        .map_err(ReplicaIoError::remote)?;
                 let open_segment_name = self
                     .replica_transport_open_segment_name(&resolved.replica)
-                    .map_err(|error| {
-                        (
-                            error.clone(),
-                            Self::remote_read_failure_marks_runtime_suspect(&error),
-                        )
-                    })?;
+                    .map_err(ReplicaIoError::remote)?;
                 let mut state = self.state.lock();
                 let (segment, mut info) = state
                     .open_segment_with_info(transport, &open_segment_name)
-                    .map_err(|error| {
-                        (
-                            error.clone(),
-                            Self::remote_read_failure_marks_runtime_suspect(&error),
-                        )
-                    })?;
+                    .map_err(ReplicaIoError::remote)?;
                 state.augment_segment_info_from_target_metadata(
                     &mut info,
                     &resolved.replica.owner,
@@ -5630,12 +5461,7 @@ impl StoreClient {
                 );
                 let target_offset =
                     Self::replica_storage_target_offset(&info, &target_chunks, &resolved.replica)
-                        .map_err(|error| {
-                        (
-                            error.clone(),
-                            Self::remote_read_failure_marks_runtime_suspect(&error),
-                        )
-                    })?;
+                        .map_err(ReplicaIoError::remote)?;
                 Self::target_buffer_transfer_requests(
                     Opcode::Read,
                     segment,
@@ -5644,78 +5470,37 @@ impl StoreClient {
                     resolved.replica.length,
                     &info,
                     transport.max_registration_bytes(),
-                )
-                .map_err(|error| {
-                    (
-                        error.clone(),
-                        Self::remote_read_failure_marks_runtime_suspect(&error),
-                    )
-                })?
+                )?
             };
-            let batch_id = transport.allocate_batch(requests.len()).map_err(|error| {
-                (
-                    error.clone(),
-                    Self::remote_read_failure_marks_runtime_suspect(&error),
-                )
-            })?;
+            let registered_here = {
+                let mut state = self.state.lock();
+                let needs_registration = !state.buffer_is_registered(buffer_ptr, length);
+                if needs_registration {
+                    state.register_external_buffer(transport, buffer_ptr, buffer_len)?;
+                }
+                needs_registration
+            };
             let hints = self.remote_batch_hints(
                 &resolved.tenant,
                 resolved.replica.length,
                 TransferPacingMode::LatencySensitive,
             );
-            let submit_result = transport.submit_with_hints(batch_id, &requests, &hints);
-            if let Err(error) = submit_result {
-                let _ = transport.free_batch(batch_id);
-                if registered_here {
-                    let _ = self
-                        .state
-                        .lock()
-                        .unregister_external_buffer(transport, buffer_ptr, buffer_len);
-                }
-                return Err((
-                    error.clone(),
-                    Self::remote_read_failure_marks_runtime_suspect(&error),
-                ));
-            }
-            let wait_result = wait_for_batch_completion_detailed(
-                transport,
-                batch_id,
-                self.transfer_stall_timeout,
-                request_deadline.instant(),
-            )
-            .map_err(|error| {
-                (
-                    StoreError::from(error.clone()),
-                    error.marks_runtime_suspect(),
-                )
-            });
-            let free_result = transport.free_batch(batch_id);
+            let transfer = self.submit_remote_reads(transport, &requests, &hints, request_deadline);
+            // Always release a temporary registration, even if allocating the batch failed.
             if registered_here {
-                let _ = self
-                    .state
-                    .lock()
-                    .unregister_external_buffer(transport, buffer_ptr, buffer_len);
-            }
-            wait_result?;
-            free_result.map_err(|error| {
-                (
-                    error.clone(),
-                    Self::remote_read_failure_marks_runtime_suspect(&error),
-                )
-            })
-        })();
-        let result = match raw_result {
-            Ok(()) => Ok(()),
-            Err((error, mark_runtime_suspect)) => {
-                self.note_remote_read_failure(
-                    &[resolved],
-                    &error,
-                    "remote_direct_get_failed",
-                    mark_runtime_suspect,
+                let cleanup = self.state.lock().unregister_external_buffer(
+                    transport, buffer_ptr, buffer_len,
                 );
-                Err(error)
+                transfer.and(cleanup.map_err(ReplicaIoError::from))
+            } else {
+                transfer
             }
-        };
+        })();
+        if let Err(failure) = &result {
+            if failure.remote {
+                self.note_remote_read_failure(&[resolved], &failure.error, "remote_direct_get_failed", true);
+            }
+        }
         debug!(
             runtime = %self.lease.runtime,
             tenant = %resolved.tenant,
@@ -5723,7 +5508,7 @@ impl StoreClient {
             bytes_out = length,
             "executed remote direct get fallback"
         );
-        tracker.finish(&result, length as u64);
+        ReplicaIoError::record(tracker, &result, length as u64);
         registry::record_transport_operation(
             "read",
             "storage",
@@ -5742,7 +5527,7 @@ impl StoreClient {
         buffer: &mut [u8],
         checked_runtimes: &mut BTreeSet<ClientRuntimeId>,
         request_deadline: RequestDeadline,
-    ) -> Result<()> {
+    ) -> ReplicaIoResult<()> {
         let length = resolved.replica.length as usize;
         if buffer.len() < length {
             warn!(
@@ -5758,7 +5543,7 @@ impl StoreClient {
                 resolved.tenant,
                 resolved.key,
                 buffer.len()
-            )));
+            )).into());
         }
         if !self
             .copy_local_replica_direct(transport, &resolved.replica, buffer, length)
@@ -5785,20 +5570,19 @@ impl StoreClient {
                         error = %e,
                         "ensure_remote_replica_reachable_once failed"
                     );
-                    e
+                    ReplicaIoError::remote(e)
                 })?;
             self.execute_remote_get_direct(transport, resolved, buffer, length, request_deadline)
-                .map_err(|e| {
+                .inspect_err(|e| {
                     warn!(
                         runtime = %self.lease.runtime,
                         tenant = %resolved.tenant,
                         key = %resolved.key,
                         segment = %resolved.replica.segment_name.0,
                         owner = %resolved.replica.owner,
-                        error = %e,
+                        error = %e.error,
                         "execute_remote_get_direct failed"
                     );
-                    e
                 })?;
         }
         validate_replica_checksum(&resolved.replica, &buffer[..length]).map_err(|e| {
@@ -5812,7 +5596,7 @@ impl StoreClient {
                 error = %e,
                 "validate_replica_checksum failed in execute_selected_replica_direct"
             );
-            e
+            ReplicaIoError::remote(e)
         })
     }
 
@@ -5952,27 +5736,15 @@ impl StoreClient {
             size as u64,
             &info,
             transport.max_registration_bytes(),
-        )?;
-        let batch_id = transport.allocate_batch(requests.len())?;
+        ).map_err(|failure| failure.error)?;
         let hints = self.remote_batch_hints(
             &resolved.tenant,
             size as u64,
             TransferPacingMode::LatencySensitive,
         );
-        if let Err(error) = transport.submit_with_hints(batch_id, &requests, &hints) {
-            let _ = transport.free_batch(batch_id);
-            return Err(error);
-        }
         let request_deadline = self.request_deadline_for_transfer(size as u64, 1);
-        let wait_result = wait_for_batch_completion_detailed(
-            transport,
-            batch_id,
-            self.transfer_stall_timeout,
-            request_deadline.instant(),
-        )
-        .map_err(StoreError::from);
-        let _ = transport.free_batch(batch_id);
-        wait_result
+        self.submit_remote_reads(transport, &requests, &hints, request_deadline)
+            .map_err(|failure| failure.error)
     }
 
     fn read_single_object_with_failover(
@@ -6014,7 +5786,9 @@ impl StoreClient {
                 request_deadline,
             ) {
                 Ok(()) => return Ok(()),
-                Err(error) => {
+                Err(failure) if !failure.remote => return Err(failure.error),
+                Err(failure) => {
+                    let error = failure.error;
                     let failed_owner = resolved.replica.owner.clone();
                     let readable_runtimes = self.readable_runtime_set(true)?;
                     if !self.try_advance_resolved_replica(

@@ -2026,7 +2026,12 @@ impl MooncakeCompatibilityFacade for StoreClient {
                 tracker.finish(&result, bytes_out);
                 Ok(sizes)
             }
-            Err(error) => {
+            Err(DirectReadError::Terminal(error)) => {
+                let result = Err(error);
+                tracker.finish(&result, 0);
+                result
+            }
+            Err(DirectReadError::Fallback(error)) => {
                 // The payload fallback copies through the CPU into the caller's
                 // buffers; that is invalid for NPU device memory. Surface the
                 // original error instead of corrupting the device buffer.

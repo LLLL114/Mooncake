@@ -11,7 +11,7 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::transport::StoreTransport;
 use crate::{
-    BandwidthShaping, MooncakeCompatibilityFacade, PlacementPlanner, StoreClient,
+    BandwidthShaping, MooncakeCompatibilityFacade, PlacementPlanner, PutRequest, StoreClient,
     StoreClientBuilder,
 };
 
@@ -31,6 +31,7 @@ enum DelayPoint {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FailurePoint {
+    Register,
     Allocate,
     Submit,
     Poll,
@@ -87,6 +88,7 @@ struct DelayedTransport {
     delay_calls_to_skip: AtomicUsize,
     gate: Arc<Gate>,
     failure: Mutex<Option<FailurePoint>>,
+    batch_allocations: AtomicUsize,
 }
 
 impl DelayedTransport {
@@ -135,6 +137,11 @@ impl StoreTransport for DelayedTransport {
     }
 
     fn register_memory(&self, addr: *mut c_void, size: usize) -> Result<()> {
+        if *self.failure.lock() == Some(FailurePoint::Register) {
+            return Err(StoreError::Transport(
+                "injected registration failure".into(),
+            ));
+        }
         self.inner.register_memory(addr, size)
     }
 
@@ -143,6 +150,7 @@ impl StoreTransport for DelayedTransport {
     }
 
     fn allocate_batch(&self, size: usize) -> Result<u64> {
+        self.batch_allocations.fetch_add(1, Ordering::SeqCst);
         if *self.failure.lock() == Some(FailurePoint::Allocate) {
             return Err(StoreError::Transport("injected allocation failure".into()));
         }
@@ -192,7 +200,13 @@ impl StoreTransport for DelayedTransport {
 }
 
 fn clients(point: DelayPoint) -> (StoreClient, StoreClient, Arc<DelayedTransport>) {
-    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    clients_with_metadata(point, Arc::new(InMemoryMetadataBackend::new()))
+}
+
+fn clients_with_metadata(
+    point: DelayPoint,
+    metadata: Arc<InMemoryMetadataBackend>,
+) -> (StoreClient, StoreClient, Arc<DelayedTransport>) {
     let base_transport = TestTransport::new("scratch-owner-segment");
     let gate = Arc::new(Gate::default());
     let transport = Arc::new(DelayedTransport {
@@ -203,6 +217,7 @@ fn clients(point: DelayPoint) -> (StoreClient, StoreClient, Arc<DelayedTransport
         delay_calls_to_skip: AtomicUsize::new(0),
         gate: gate.clone(),
         failure: Mutex::new(None),
+        batch_allocations: AtomicUsize::new(0),
     });
     let owner = StoreClientBuilder::new(metadata.clone(), "scratch-owner")
         .state(ClientLifecycleState::Active)
@@ -342,7 +357,8 @@ fn remote_put_releases_scratch_on_error_return() {
         *transport.failure.lock() = Some(failure);
         let error = writer
             .write_reserved_replicas(&[target], &[reservation], &[7; 64], None)
-            .expect_err("the injected transfer failure should reach the caller");
+            .expect_err("the injected transfer failure should reach the caller")
+            .error;
         assert!(
             matches!(&error, StoreError::Transport(message) if message.contains(expected)),
             "expected {failure:?}, got {error:?}"
@@ -381,4 +397,242 @@ fn registered_remote_put_does_not_reserve_scratch() {
     result.expect("registered sources should work with no available scratch space");
     assert_eq!(owner.get("registered").unwrap(), payload);
     drop(scratch);
+}
+
+#[test]
+fn staged_batch_put_scratch_exhaustion_keeps_owner_healthy() {
+    let (owner, writer, transport) = clients(DelayPoint::Submit);
+    transport.armed.store(false, Ordering::SeqCst);
+    let oversized = [1; SCRATCH_BYTES + 1];
+    let error = writer
+        .batch_put(&[PutRequest::new("too-large", &oversized)])
+        .unwrap_err();
+    assert!(matches!(error, StoreError::Allocator(_)), "{error}");
+    assert!(!writer.runtime_is_suspect(owner.runtime_id()));
+    assert!(writer.query_route("too-large").unwrap().is_none());
+    assert!(transport.inner.submitted_batch_sizes().is_empty());
+}
+
+fn check_local_batch_failure(batch: bool, failure: FailurePoint, expected: &str) {
+    let (owner, writer, transport) = clients(DelayPoint::Submit);
+    transport.armed.store(false, Ordering::SeqCst);
+    let payload = [0x5a; SCRATCH_BYTES];
+    let put = || {
+        if batch {
+            writer
+                .batch_put(&[PutRequest::new("retry", &payload)])
+                .map(|_| ())
+        } else {
+            writer.put("retry", &payload).map(|_| ())
+        }
+    };
+    let initial = owner.allocator.lock().usage_bytes();
+    *transport.failure.lock() = Some(failure);
+    let error = put().expect_err("local batch management failure should fail PUT");
+    let submissions = transport.inner.submitted_batch_sizes();
+    match failure {
+        FailurePoint::Allocate => assert!(submissions.is_empty()),
+        FailurePoint::Free => assert_eq!(submissions, [1]),
+        _ => unreachable!(),
+    }
+    assert!(!writer.runtime_is_suspect(owner.runtime_id()), "{error}");
+    assert!(
+        matches!(&error, StoreError::Transport(msg) if msg == expected),
+        "{error}"
+    );
+    assert!(writer.query_route("retry").unwrap().is_none());
+    assert_eq!(owner.allocator.lock().usage_bytes(), initial);
+
+    // Reusing the entire scratch window must work without waiting for a new lease.
+    *transport.failure.lock() = None;
+    put().unwrap();
+    assert_eq!(owner.get("retry").unwrap(), payload);
+}
+
+#[test]
+fn staged_put_local_batch_allocation_failure_keeps_owner_healthy() {
+    check_local_batch_failure(false, FailurePoint::Allocate, "injected allocation failure");
+}
+
+#[test]
+fn staged_batch_put_local_batch_allocation_failure_keeps_owner_healthy() {
+    check_local_batch_failure(true, FailurePoint::Allocate, "injected allocation failure");
+}
+
+#[test]
+fn staged_put_local_batch_cleanup_failure_keeps_owner_healthy() {
+    for batch in [false, true] {
+        check_local_batch_failure(batch, FailurePoint::Free, "injected cleanup failure");
+    }
+}
+
+fn check_local_get_failure(size: usize, registered: bool, failure: FailurePoint) {
+    let (owner, mut reader, transport) = clients(DelayPoint::Submit);
+    transport.armed.store(false, Ordering::SeqCst);
+    let payload = vec![0x5a; size];
+    owner.put("read", &payload).unwrap();
+    reader.request_timeout_override = Some(Duration::from_millis(100));
+    let mut dst = vec![0; size];
+    let ptr = dst.as_mut_ptr().cast();
+    if registered {
+        reader.register_buffer(ptr, size).unwrap();
+    }
+    let original = transport.inner.state.lock().registered_memory.clone();
+    let allocations = transport.batch_allocations.load(Ordering::SeqCst);
+    *transport.failure.lock() = Some(failure);
+    let error = reader.get_into("read", &mut dst).unwrap_err();
+    let expected = match failure {
+        FailurePoint::Allocate => "injected allocation failure",
+        FailurePoint::Free => "injected cleanup failure",
+        FailurePoint::Register => "injected registration failure",
+        _ => unreachable!(),
+    };
+    assert!(error.to_string().contains(expected), "{error}");
+    assert_eq!(transport.inner.state.lock().registered_memory, original);
+    assert_eq!(
+        reader.state.lock().buffer_is_registered(ptr, size),
+        registered
+    );
+    assert_eq!(
+        transport.batch_allocations.load(Ordering::SeqCst) - allocations,
+        usize::from(failure != FailurePoint::Register),
+        "local GET failure must not trigger per-key retries"
+    );
+    assert!(!reader.runtime_is_suspect(owner.runtime_id()));
+    *transport.failure.lock() = None;
+    assert_eq!(reader.get_into("read", &mut dst).unwrap(), size);
+    assert_eq!(dst, payload);
+    if registered {
+        reader.unregister_buffer(ptr, size).unwrap();
+    }
+}
+
+#[test]
+fn staged_get_local_batch_failure_does_not_retry() {
+    for failure in [FailurePoint::Allocate, FailurePoint::Free] {
+        check_local_get_failure(64, false, failure);
+    }
+}
+
+#[test]
+fn registered_get_local_batch_failure_does_not_retry() {
+    for failure in [FailurePoint::Allocate, FailurePoint::Free] {
+        check_local_get_failure(64, true, failure);
+    }
+}
+
+#[test]
+fn direct_get_cleans_up_temporary_registration_on_failure() {
+    for failure in [
+        FailurePoint::Allocate,
+        FailurePoint::Free,
+        FailurePoint::Register,
+    ] {
+        check_local_get_failure(SCRATCH_BYTES + 1, false, failure);
+    }
+}
+
+#[test]
+fn request_deadline_does_not_quarantine_put_owner() {
+    let (owner, mut writer, transport) = clients(DelayPoint::Completion);
+    transport.armed.store(false, Ordering::SeqCst);
+    writer.request_timeout_override = Some(Duration::from_millis(20));
+    *transport.failure.lock() = Some(FailurePoint::Timeout);
+    let error = writer.put("deadline", &[7; 64]).unwrap_err();
+    assert!(!writer.runtime_is_suspect(owner.runtime_id()), "{error}");
+    assert!(error.to_string().contains("request deadline"), "{error}");
+}
+
+#[test]
+fn local_get_failure_does_not_switch_or_prune_replicas() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let (owner, mut reader, transport) =
+        clients_with_metadata(DelayPoint::Submit, metadata.clone());
+    transport.armed.store(false, Ordering::SeqCst);
+    let peer = super::publish_storage_node(
+        &metadata,
+        &Arc::new(transport.inner.peer("scratch-peer")),
+        "second-owner",
+        "second-segment",
+        "pool-a",
+    );
+    super::wait_for_runtime_visibility(&reader, &peer);
+    let mut payload = [4u8; SCRATCH_BYTES + 1];
+    let ptr = payload.as_mut_ptr().cast();
+    reader.register_buffer(ptr, payload.len()).unwrap();
+    let route = reader
+        .put_from_with_policy(
+            "replicated",
+            ptr,
+            payload.len(),
+            &crate::ReplicationPolicy::new().replica_count(2),
+        )
+        .unwrap();
+    reader.unregister_buffer(ptr, payload.len()).unwrap();
+    assert_eq!(route.replicas.len(), 2);
+    reader.request_timeout_override = Some(Duration::from_millis(100));
+    *transport.failure.lock() = Some(FailurePoint::Allocate);
+    let err = reader.get("replicated").unwrap_err();
+    assert!(!reader.runtime_is_suspect(owner.runtime_id()));
+    assert!(!reader.runtime_is_suspect(&peer));
+    assert!(
+        err.to_string().contains("injected allocation failure"),
+        "{err}"
+    );
+    assert_eq!(reader.query_route("replicated").unwrap().unwrap(), route);
+    *transport.failure.lock() = None;
+    assert_eq!(reader.get("replicated").unwrap(), payload);
+}
+
+#[test]
+fn range_get_reports_local_batch_cleanup_errors() {
+    let (owner, reader, transport) = clients(DelayPoint::Submit);
+    transport.armed.store(false, Ordering::SeqCst);
+    owner.put("range", b"abcdef").unwrap();
+    let mut dst = [0u8; 3];
+    reader
+        .register_buffer(dst.as_mut_ptr().cast(), dst.len())
+        .unwrap();
+    *transport.failure.lock() = Some(FailurePoint::Free);
+    let result =
+        unsafe { reader.get_into_range("default", "range", dst.as_mut_ptr(), dst.len(), 0, 1, 3) };
+    reader
+        .unregister_buffer(dst.as_mut_ptr().cast(), dst.len())
+        .unwrap();
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("injected cleanup failure"));
+    assert!(!reader.runtime_is_suspect(owner.runtime_id()));
+}
+
+#[test]
+fn multi_buffer_get_does_not_replay_local_batch_failures() {
+    let (owner, mut reader, transport) = clients(DelayPoint::Submit);
+    reader.request_timeout_override = Some(Duration::from_millis(100));
+    transport.armed.store(false, Ordering::SeqCst);
+    owner.put("multi", b"abcdef").unwrap();
+    let mut dst = [0u8; 6];
+    reader
+        .register_buffer(dst.as_mut_ptr().cast(), dst.len())
+        .unwrap();
+    *transport.failure.lock() = Some(FailurePoint::Free);
+    let before = transport.batch_allocations.load(Ordering::SeqCst);
+    let (a, b) = dst.split_at_mut(3);
+    let result = reader.batch_get_into_multi_buffers(&mut [crate::MultiBufferGetRequest::new(
+        "multi",
+        &mut [a, b],
+    )]);
+    reader
+        .unregister_buffer(dst.as_mut_ptr().cast(), dst.len())
+        .unwrap();
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("injected cleanup failure"));
+    assert_eq!(
+        transport.batch_allocations.load(Ordering::SeqCst) - before,
+        1
+    );
+    assert!(!reader.runtime_is_suspect(owner.runtime_id()));
 }
